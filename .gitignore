@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+.venv311/
+agent/data/
+agent/gptcache_data/
+
+# Node
+node_modules/
+frontend/dist/
+
+# Go
+backend/bin/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Env & secrets
+.env
+.env.local
+
+# Runtime data / logs
+data/
+*.log
