@@ -1,0 +1,37 @@
+# IndusKB Agent 服务依赖（Python 3.11）
+# 运行环境建议使用 uv 或 pip 安装：uv pip install --python .venv311 -r agent/requirements.txt
+
+# --- Web 框架 ---
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.8
+pydantic-settings>=2.4
+
+# --- Agent 编排 ---
+langgraph>=0.2.0
+
+# --- LLM 网关与弹性 ---
+litellm>=1.44
+tenacity>=8.2
+pybreaker>=0.8
+
+# --- 存储与检索 ---
+chromadb>=0.5.5
+redis>=5.0
+rank-bm25>=0.2.2
+jieba>=0.42.1
+
+# --- 模型推理 ---
+FlagEmbedding>=1.2
+sentence-transformers>=2.7
+
+# --- 文档解析 ---
+pdfplumber>=0.11
+PyMuPDF>=1.24
+python-docx>=1.1
+openpyxl>=3.1
+
+# --- 测试 ---
+pytest>=8.0
+pytest-asyncio>=0.23
+httpx>=0.27
