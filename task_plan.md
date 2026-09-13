@@ -38,3 +38,9 @@
 | 错误 | 尝试次数 | 解决方案 |
 |------|---------|---------|
 | （空） | | |
+
+## 阶段6 端到端验证结论（2026-09-13）
+- 本地全栈真实验证：Go 网关(:8000) + Agent(:8100) + MySQL(本机) + Redis(docker) + Chroma(docker:8001)
+- scripts/smoke_e2e.py **12/12 通过**：登录→文档上传→BGE-M3向量化→哈希查重→稠密检索(0.76)→BM25稀疏(8命中)→租户隔离→维修记录→快速分享→24h浏览计数(第5次触发审核)→诊断错误路径→统计→审计
+- 验证中修复：LangGraph finalize 节点必须写 state 键（error 路径 500）、diagnose 路由异常收敛 JSON 信封、/internal/health 支持 POST 探活、HF 离线模式必须在 import 前设置（agent/__init__.py 引导）、迁移 SQL user_id/engineer_id 放宽 64 位存 UUID、compose 的 Chroma 端口映射(8001:8000)与 /data 卷
+- 未验证项（需真实 DeepSeek API Key）：LLM 诊断 happy-path、引导追问、结构化报告生成——单元测试已覆盖，冒烟验证了无 Key 时的优雅报错

@@ -34,15 +34,18 @@ services:
   chroma:
     # 生产建议固定到与 agent 依赖匹配的版本
     image: chromadb/chroma:latest
+    environment:
+      IS_PERSISTENT: "TRUE"
+      ANONYMIZED_TELEMETRY: "FALSE"
     volumes:
-      - chroma_data:/chroma/chroma
+      - chroma_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:8001/api/v2/heartbeat || curl -sf http://localhost:8001/api/v1/heartbeat"]
+      test: ["CMD-SHELL", "curl -sf http://localhost:8000/api/v2/heartbeat || curl -sf http://localhost:8000/api/v1/heartbeat"]
       interval: 5s
       timeout: 3s
       retries: 30
     ports:
-      - "8001:8001"
+      - "8001:8000"
 
   agent:
     build:

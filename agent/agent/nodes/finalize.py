@@ -5,8 +5,9 @@ from agent.state import DiagnoseState
 
 
 def finalize_node(state: DiagnoseState) -> dict:
+    # LangGraph 要求节点至少写一个 state 键（error 路径 final_result 已由上游构造）
     if state.get("final_result") is not None:
-        return {}
+        return {"status": state.get("status", "completed")}
     report = state.get("report") or {}
     return {
         "status": "completed",

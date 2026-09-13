@@ -62,7 +62,13 @@ def _to_response(state: DiagnoseState) -> DiagnoseResponse:
 
 @router.post("/diagnose", response_model=Envelope)
 def diagnose(req: DiagnoseRequest):
-    state = run_diagnosis(_initial_state(req))
+    try:
+        state = run_diagnosis(_initial_state(req))
+    except AgentError:
+        raise
+    except Exception as exc:  # noqa: BLE001 —— 图执行异常统一收敛为 JSON 错误信封
+        logger.error("诊断图执行异常", extra={"extra_fields": {"error": str(exc)}})
+        raise AgentError(f"诊断执行失败：{exc}")
     data = _to_response(state)
     return Envelope(data=data.model_dump(), trace_id=trace_id_var.get())
 
@@ -97,7 +103,7 @@ def cases_view(req: ViewEventRequest):
     )
 
 
-@router.get("/health", response_model=Envelope)
+@router.api_route("/health", methods=["GET", "POST"], response_model=Envelope)
 def health():
     s = get_settings()
     chroma_status = "ok"

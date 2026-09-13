@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from typing import Any
 
@@ -107,6 +108,11 @@ class LLMClient:
 class EmbeddingClient:
     def __init__(self) -> None:
         s = get_settings()
+        if s.hf_local_files_only:
+            # FlagEmbedding 即使 local_files_only=True 也会请求 HF Hub API；
+            # 离线部署需同时设置 HF_HUB_OFFLINE / TRANSFORMERS_OFFLINE 强制走本地缓存。
+            os.environ.setdefault("HF_HUB_OFFLINE", "1")
+            os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
         self.model: Any = None
         self.dim: int = 0
         self.backend: str = ""
@@ -126,7 +132,12 @@ class EmbeddingClient:
             try:
                 from sentence_transformers import SentenceTransformer
 
-                self.model = SentenceTransformer(s.fallback_embedding_model, device=s.embedding_device)
+                # 离线由 agent/__init__.py 的 HF_HUB_OFFLINE 环境变量保证；
+                # 本版本 SentenceTransformer 不支持 local_files_only 参数
+                self.model = SentenceTransformer(
+                    s.fallback_embedding_model,
+                    device=s.embedding_device,
+                )
                 self.dim = self.model.get_sentence_embedding_dimension() or 384
                 self.backend = "minilm-fallback"
                 if self.dim != 1024:
