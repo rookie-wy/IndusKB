@@ -3,7 +3,7 @@
 > 本文件由重构会话维护，记录项目当前状态；并设有定时任务每 30 分钟自动保存快照。
 > 详细过程日志见根目录 `progress.md`（会话流水），规划决策见 `task_plan.md` / `findings.md`。
 
-**快照时间**：2026-09-13（重构完成）
+**快照时间**：2026-09-13（定时快照 · 重构已收官，工作区干净）
 **总体进度**：6/6 阶段全部完成 ✅ 端到端冒烟 12/12 通过
 
 ---
@@ -40,14 +40,18 @@
 - 迁移：`migrations/0001_init.sql` 8 表幂等 DDL（CHECK/唯一哈希/外键/索引），启动自动迁移 + admin 种子
 - 测试：service 层 8 用例 + api 层 4 用例（登录→诊断→契约）全绿
 
-### 阶段 4：前端（`frontend/`，React 18 + TS + Vite + AntD 5）——当前进行中
-- 已写完：登录页、诊断工作台（对话流+追问应答+高风险强制确认弹窗+结构化报告渲染）、知识文档（拖拽上传/列表）、案例中心（快速分享+待审核水印）、设备台账（登记/列表）、高风险审计（admin）、运营看板
+### 阶段 4：前端（`frontend/`，React 18 + TS + Vite + AntD 5）—— ✅ 已完成
+- 页面：登录页、诊断工作台（对话流+追问应答+高风险强制确认弹窗+结构化报告渲染）、知识文档（拖拽上传/列表）、案例中心（快速分享+待审核水印）、设备台账（登记/列表）、高风险审计（admin）、运营看板
 - API 层：axios 封装（token 注入/401 跳登录/统一错误提示/trace 透传）、完整 TS 类型契约
-- **npm install 已完成（exit 0）**；待执行 `npm run build`（tsc --noEmit + vite build）验证
+- 构建验证：`npm run build`（tsc --noEmit + vite build）通过，antd/react vendor 分包；产物 frontend/dist 已生成
 
 ## 三、近期提交
 
 ```
+ae4dcd2 docs: finalize requirements acceptance and progress records (all 6 phases complete)
+9cfc4b0 fix: end-to-end verification findings across the stack
+4a65516 build: deployment tooling, CI and project docs
+c572053 feat(frontend): React+TS admin console for diagnosis and knowledge ops
 884f40d feat(backend): Go gateway with auth/RBAC, diagnosis orchestration and audit
 50ae1d2 docs: record phase 0-2 progress in planning files
 69ef93b feat(agent): rebuild Python agent service with LangGraph pipeline and internal API
