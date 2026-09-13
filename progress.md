@@ -38,3 +38,10 @@
   - migrations/0001_init.sql：8 表幂等 DDL（含 CHECK/唯一哈希/外键/索引）；启动自动迁移 + admin 种子
   - 测试：service 层 8 用例（风险拦截/暂存确认/续问合并/登录JWT/种子）+ api 层 4 用例（登录契约/鉴权/全链路诊断/healthz）全部通过；go vet 干净
   - 依赖：gin、go-sql-driver、go-redis v9、golang-jwt v5、gobreaker、prometheus、x/crypto、x/time
+
+- [x] 阶段4 前端（本次会话完成编码+构建验证）：
+  - React 18 + TS + Vite + AntD 5；7 页面（登录/诊断工作台/文档/案例/设备/审计/看板）
+  - 诊断工作台：对话流、追问应答（continue）、高风险强制确认弹窗（备注→审计）、结构化报告渲染（原因/步骤/备件/出处/置信度）
+  - axios 封装：token 注入、401 跳登录、统一错误提示；TS 类型与后端契约一一对应
+  - npm run build（tsc --noEmit + vite build）通过；antd/react vendor 分包
+  - 修复：import.meta.env 类型声明、Drawer→Modal、vite.config ESM 路径（@types/node）
