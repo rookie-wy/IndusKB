@@ -1,0 +1,377 @@
+// Package repository MySQL 访问层：显式列名 + 强制 tenant_id 过滤
+// （修复 v2.2 的 SELECT * 位置耦合与多租户隔离失效）。
+package repository
+
+import (
+	"database/sql"
+	"errors"
+
+	"github.com/induskb/backend/internal/domain"
+	"github.com/induskb/backend/pkg/errs"
+)
+
+// DB 封装 *sql.DB。
+type DB struct {
+	SQL *sql.DB
+}
+
+func NewDB(sqlDB *sql.DB) *DB { return &DB{SQL: sqlDB} }
+
+var ErrNoRows = sql.ErrNoRows
+
+func IsNoRows(err error) bool { return errors.Is(err, sql.ErrNoRows) }
+
+// ---------------------------------------------------------------------------
+// UserRepo
+// ---------------------------------------------------------------------------
+
+type UserRepo struct{ db *DB }
+
+func NewUserRepo(db *DB) *UserRepo { return &UserRepo{db: db} }
+
+const userColumns = "`id`, `tenant_id`, `username`, `password_hash`, `role`, `status`, `created_at`"
+
+func scanUser(row *sql.Row) (*domain.User, error) {
+	var u domain.User
+	err := row.Scan(&u.ID, &u.TenantID, &u.Username, &u.PasswordHash, &u.Role, &u.Status, &u.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &u, nil
+}
+
+func (r *UserRepo) Count() (int, error) {
+	var n int
+	err := r.db.SQL.QueryRow("SELECT COUNT(*) FROM users").Scan(&n)
+	return n, err
+}
+
+func (r *UserRepo) FindByUsername(username string) (*domain.User, error) {
+	row := r.db.SQL.QueryRow(
+		"SELECT "+userColumns+" FROM users WHERE username = ? AND status = 'active'", username)
+	u, err := scanUser(row)
+	if err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+func (r *UserRepo) Insert(u *domain.User) error {
+	_, err := r.db.SQL.Exec(
+		"INSERT INTO users (`id`, `tenant_id`, `username`, `password_hash`, `role`, `status`) VALUES (?,?,?,?,?,?)",
+		u.ID, u.TenantID, u.Username, u.PasswordHash, u.Role, u.Status)
+	if err != nil {
+		return errs.DB("写入用户失败", err)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// DocumentRepo
+// ---------------------------------------------------------------------------
+
+type DocumentRepo struct{ db *DB }
+
+func NewDocumentRepo(db *DB) *DocumentRepo { return &DocumentRepo{db: db} }
+
+const documentColumns = "`id`, `tenant_id`, `title`, `file_url`, `doc_type`, `status`, `chunks_count`, `version`, `content_hash`, `created_at`"
+
+func scanDocument(row interface{ Scan(...any) error }) (*domain.Document, error) {
+	var d domain.Document
+	err := row.Scan(&d.ID, &d.TenantID, &d.Title, &d.FileURL, &d.DocType, &d.Status, &d.ChunksCount, &d.Version, &d.ContentHash, &d.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &d, nil
+}
+
+func (r *DocumentRepo) Insert(d *domain.Document) error {
+	_, err := r.db.SQL.Exec(
+		"INSERT INTO documents (`id`,`tenant_id`,`title`,`file_url`,`doc_type`,`status`,`chunks_count`,`version`,`content_hash`) VALUES (?,?,?,?,?,?,?,?,?)",
+		d.ID, d.TenantID, d.Title, d.FileURL, d.DocType, d.Status, d.ChunksCount, d.Version, d.ContentHash)
+	if err != nil {
+		return errs.DB("写入文档失败", err)
+	}
+	return nil
+}
+
+func (r *DocumentRepo) UpdateStatus(id, tenantID, status string, chunks int) error {
+	_, err := r.db.SQL.Exec(
+		"UPDATE documents SET `status`=?, `chunks_count`=? WHERE `id`=? AND `tenant_id`=?",
+		status, chunks, id, tenantID)
+	if err != nil {
+		return errs.DB("更新文档状态失败", err)
+	}
+	return nil
+}
+
+func (r *DocumentRepo) FindByHash(tenantID, hash string) (*domain.Document, error) {
+	row := r.db.SQL.QueryRow(
+		"SELECT "+documentColumns+" FROM documents WHERE `tenant_id`=? AND `content_hash`=? LIMIT 1", tenantID, hash)
+	d, err := scanDocument(row)
+	if err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+func (r *DocumentRepo) FindByID(id, tenantID string) (*domain.Document, error) {
+	row := r.db.SQL.QueryRow(
+		"SELECT "+documentColumns+" FROM documents WHERE `id`=? AND `tenant_id`=?", id, tenantID)
+	d, err := scanDocument(row)
+	if err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+// ListByTypes 按 doc_type 集合分页列出（documents 与 cases 共用）。
+func (r *DocumentRepo) ListByTypes(tenantID string, types []string, limit, offset int) ([]*domain.Document, error) {
+	query := "SELECT " + documentColumns + " FROM documents WHERE `tenant_id`=?"
+	args := []any{tenantID}
+	if len(types) > 0 {
+		placeholders := ""
+		for i, t := range types {
+			if i > 0 {
+				placeholders += ","
+			}
+			placeholders += "?"
+			args = append(args, t)
+		}
+		query += " AND `doc_type` IN (" + placeholders + ")"
+	}
+	query += " ORDER BY `created_at` DESC LIMIT ? OFFSET ?"
+	args = append(args, limit, offset)
+
+	rows, err := r.db.SQL.Query(query, args...)
+	if err != nil {
+		return nil, errs.DB("查询文档列表失败", err)
+	}
+	defer rows.Close()
+	var list []*domain.Document
+	for rows.Next() {
+		d, err := scanDocument(rows)
+		if err != nil {
+			return nil, errs.DB("扫描文档行失败", err)
+		}
+		list = append(list, d)
+	}
+	return list, rows.Err()
+}
+
+// ---------------------------------------------------------------------------
+// DeviceRepo
+// ---------------------------------------------------------------------------
+
+type DeviceRepo struct{ db *DB }
+
+func NewDeviceRepo(db *DB) *DeviceRepo { return &DeviceRepo{db: db} }
+
+const deviceColumns = "`id`, `tenant_id`, `model`, `serial_number`, `subsystem`, `location`, `created_at`"
+
+func scanDevice(row interface{ Scan(...any) error }) (*domain.Device, error) {
+	var d domain.Device
+	err := row.Scan(&d.ID, &d.TenantID, &d.Model, &d.SerialNumber, &d.Subsystem, &d.Location, &d.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &d, nil
+}
+
+func (r *DeviceRepo) Insert(d *domain.Device) error {
+	_, err := r.db.SQL.Exec(
+		"INSERT INTO devices (`id`,`tenant_id`,`model`,`serial_number`,`subsystem`,`location`) VALUES (?,?,?,?,?,?)",
+		d.ID, d.TenantID, d.Model, d.SerialNumber, d.Subsystem, d.Location)
+	if err != nil {
+		return errs.DB("写入设备失败", err)
+	}
+	return nil
+}
+
+func (r *DeviceRepo) FindByID(id, tenantID string) (*domain.Device, error) {
+	row := r.db.SQL.QueryRow(
+		"SELECT "+deviceColumns+" FROM devices WHERE `id`=? AND `tenant_id`=?", id, tenantID)
+	d, err := scanDevice(row)
+	if err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+func (r *DeviceRepo) List(tenantID string, limit, offset int) ([]*domain.Device, error) {
+	rows, err := r.db.SQL.Query(
+		"SELECT "+deviceColumns+" FROM devices WHERE `tenant_id`=? ORDER BY `created_at` DESC LIMIT ? OFFSET ?",
+		tenantID, limit, offset)
+	if err != nil {
+		return nil, errs.DB("查询设备列表失败", err)
+	}
+	defer rows.Close()
+	var list []*domain.Device
+	for rows.Next() {
+		d, err := scanDevice(rows)
+		if err != nil {
+			return nil, errs.DB("扫描设备行失败", err)
+		}
+		list = append(list, d)
+	}
+	return list, rows.Err()
+}
+
+// ---------------------------------------------------------------------------
+// FaultRecordRepo
+// ---------------------------------------------------------------------------
+
+type FaultRecordRepo struct{ db *DB }
+
+func NewFaultRecordRepo(db *DB) *FaultRecordRepo { return &FaultRecordRepo{db: db} }
+
+const faultColumns = "`id`, `tenant_id`, `device_id`, `fault_code`, `symptoms`, `diagnosis`, `solution`, `parts_used`, `engineer_id`, `status`, `is_quick_shared`, `created_at`"
+
+func scanFaultRecord(row interface{ Scan(...any) error }) (*domain.FaultRecord, error) {
+	var f domain.FaultRecord
+	var deviceID sql.NullString
+	err := row.Scan(&f.ID, &f.TenantID, &deviceID, &f.FaultCode, &f.Symptoms, &f.Diagnosis,
+		&f.Solution, &f.PartsUsed, &f.EngineerID, &f.Status, &f.IsQuickShared, &f.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	if deviceID.Valid {
+		v := deviceID.String
+		f.DeviceID = &v
+	}
+	return &f, nil
+}
+
+func (r *FaultRecordRepo) Insert(f *domain.FaultRecord) error {
+	_, err := r.db.SQL.Exec(
+		"INSERT INTO fault_records (`id`,`tenant_id`,`device_id`,`fault_code`,`symptoms`,`diagnosis`,`solution`,`parts_used`,`engineer_id`,`status`,`is_quick_shared`) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+		f.ID, f.TenantID, f.DeviceID, f.FaultCode, f.Symptoms, f.Diagnosis, f.Solution, f.PartsUsed, f.EngineerID, f.Status, f.IsQuickShared)
+	if err != nil {
+		return errs.DB("写入维修记录失败", err)
+	}
+	return nil
+}
+
+func (r *FaultRecordRepo) FindByID(id, tenantID string) (*domain.FaultRecord, error) {
+	row := r.db.SQL.QueryRow(
+		"SELECT "+faultColumns+" FROM fault_records WHERE `id`=? AND `tenant_id`=?", id, tenantID)
+	f, err := scanFaultRecord(row)
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+func (r *FaultRecordRepo) List(tenantID string, limit, offset int) ([]*domain.FaultRecord, error) {
+	rows, err := r.db.SQL.Query(
+		"SELECT "+faultColumns+" FROM fault_records WHERE `tenant_id`=? ORDER BY `created_at` DESC LIMIT ? OFFSET ?",
+		tenantID, limit, offset)
+	if err != nil {
+		return nil, errs.DB("查询维修记录失败", err)
+	}
+	defer rows.Close()
+	var list []*domain.FaultRecord
+	for rows.Next() {
+		f, err := scanFaultRecord(rows)
+		if err != nil {
+			return nil, errs.DB("扫描维修记录行失败", err)
+		}
+		list = append(list, f)
+	}
+	return list, rows.Err()
+}
+
+func (r *FaultRecordRepo) MarkQuickShared(id, tenantID string) error {
+	_, err := r.db.SQL.Exec(
+		"UPDATE fault_records SET `is_quick_shared`=1 WHERE `id`=? AND `tenant_id`=?", id, tenantID)
+	if err != nil {
+		return errs.DB("更新快速分享标记失败", err)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// HighRiskAuditRepo（只追加）
+// ---------------------------------------------------------------------------
+
+type HighRiskAuditRepo struct{ db *DB }
+
+func NewHighRiskAuditRepo(db *DB) *HighRiskAuditRepo { return &HighRiskAuditRepo{db: db} }
+
+const auditColumns = "`id`, `tenant_id`, `user_id`, `session_id`, `trace_id`, `risk_description`, `original_suggestion`, `user_comment`, `created_at`"
+
+func (r *HighRiskAuditRepo) Insert(a *domain.HighRiskAudit) error {
+	_, err := r.db.SQL.Exec(
+		"INSERT INTO high_risk_audit (`id`,`tenant_id`,`user_id`,`session_id`,`trace_id`,`risk_description`,`original_suggestion`,`user_comment`) VALUES (?,?,?,?,?,?,?,?)",
+		a.ID, a.TenantID, a.UserID, a.SessionID, a.TraceID, a.RiskDescription, a.OriginalSuggestion, a.UserComment)
+	if err != nil {
+		return errs.DB("写入高风险审计失败", err)
+	}
+	return nil
+}
+
+func (r *HighRiskAuditRepo) List(tenantID string, limit, offset int) ([]*domain.HighRiskAudit, error) {
+	rows, err := r.db.SQL.Query(
+		"SELECT "+auditColumns+" FROM high_risk_audit WHERE `tenant_id`=? ORDER BY `created_at` DESC LIMIT ? OFFSET ?",
+		tenantID, limit, offset)
+	if err != nil {
+		return nil, errs.DB("查询审计日志失败", err)
+	}
+	defer rows.Close()
+	var list []*domain.HighRiskAudit
+	for rows.Next() {
+		var a domain.HighRiskAudit
+		if err := rows.Scan(&a.ID, &a.TenantID, &a.UserID, &a.SessionID, &a.TraceID,
+			&a.RiskDescription, &a.OriginalSuggestion, &a.UserComment, &a.CreatedAt); err != nil {
+			return nil, errs.DB("扫描审计行失败", err)
+		}
+		list = append(list, &a)
+	}
+	return list, rows.Err()
+}
+
+// ---------------------------------------------------------------------------
+// InteractionLogRepo
+// ---------------------------------------------------------------------------
+
+type InteractionLogRepo struct{ db *DB }
+
+func NewInteractionLogRepo(db *DB) *InteractionLogRepo { return &InteractionLogRepo{db: db} }
+
+func (r *InteractionLogRepo) Insert(l *domain.InteractionLog) error {
+	_, err := r.db.SQL.Exec(
+		"INSERT INTO interaction_logs (`id`,`tenant_id`,`session_id`,`user_id`,`query`,`response`,`trace_id`,`feedback`) VALUES (?,?,?,?,?,?,?,?)",
+		l.ID, l.TenantID, l.SessionID, l.UserID, l.Query, l.Response, l.TraceID, l.Feedback)
+	if err != nil {
+		return errs.DB("写入交互日志失败", err)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// 统计
+// ---------------------------------------------------------------------------
+
+type StatsRepo struct{ db *DB }
+
+func NewStatsRepo(db *DB) *StatsRepo { return &StatsRepo{db: db} }
+
+func (r *StatsRepo) Counts(tenantID string) (map[string]int64, error) {
+	out := map[string]int64{}
+	queries := map[string]string{
+		"documents":       "SELECT COUNT(*) FROM documents WHERE `tenant_id`=?",
+		"cases":           "SELECT COUNT(*) FROM documents WHERE `tenant_id`=? AND `doc_type` IN ('case','tmp_case')",
+		"devices":         "SELECT COUNT(*) FROM devices WHERE `tenant_id`=?",
+		"fault_records":   "SELECT COUNT(*) FROM fault_records WHERE `tenant_id`=?",
+		"high_risk_audit": "SELECT COUNT(*) FROM high_risk_audit WHERE `tenant_id`=?",
+		"quick_shared":    "SELECT COUNT(*) FROM fault_records WHERE `tenant_id`=? AND `is_quick_shared`=1",
+	}
+	for key, q := range queries {
+		var n int64
+		if err := r.db.SQL.QueryRow(q, tenantID).Scan(&n); err != nil {
+			return nil, errs.DB("统计查询失败: "+key, err)
+		}
+		out[key] = n
+	}
+	return out, nil
+}

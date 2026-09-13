@@ -28,3 +28,13 @@
   - 测试：40/40 通过（pytest，patch 点为使用方模块名）
   - 坑：LangGraph 节点名不可与 state 键同名（simple_answer 撞名，节点改名 generate_simple_answer）；BM25 小语料 IDF≈0 为数学事实，非库 bug
   - 依赖补装：jieba / python-docx / openpyxl（uv pip --python .venv311）
+
+- [x] 阶段3 Go 后端（本次会话完成）：
+  - cmd/server/main.go 手工装配；internal/{api,handler,service,repository,domain,infra,config} + pkg/{errs,response}
+  - 20 条路由：auth/login、diagnose(single/agent/continue)、high-risk/confirm、high-risk/audit(admin)、documents(upload/list/get)、cases(quick-share/list)、devices CRUD、fault-records、sessions/:id、stats、healthz、metrics
+  - 中间件：Trace/JWT+RBAC/租户注入/IP限流/访问日志/panic恢复/CORS白名单；优雅停机
+  - repository 全显式列名 + tenant_id 强制；session/风险暂存走 Redis（TTL 24h/600s）
+  - agentclient：gobreaker 熔断 + 网络错误重试 + X-Internal-Token/X-Trace-Id 透传
+  - migrations/0001_init.sql：8 表幂等 DDL（含 CHECK/唯一哈希/外键/索引）；启动自动迁移 + admin 种子
+  - 测试：service 层 8 用例（风险拦截/暂存确认/续问合并/登录JWT/种子）+ api 层 4 用例（登录契约/鉴权/全链路诊断/healthz）全部通过；go vet 干净
+  - 依赖：gin、go-sql-driver、go-redis v9、golang-jwt v5、gobreaker、prometheus、x/crypto、x/time
