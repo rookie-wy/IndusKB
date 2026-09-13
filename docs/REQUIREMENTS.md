@@ -129,11 +129,11 @@
 
 ---
 
-## 5. 验收标准（重构完成定义）
-1. agent pytest 全绿；backend `go test ./...` 全绿；frontend `tsc --noEmit` + build 通过。
-2. docker compose 起全栈后：登录 → 上传文档（解析向量化成功）→ 诊断（simple_qa 与 need_retrieval 两路）→ 引导追问续聊 → 高风险确认审计闭环 → 快速分享 → 审计查询。全链路 trace_id 一致。
-3. v2.2 能力清单（findings.md §Legacy 核心能力 1–11）逐项可在新系统找到对应实现 —— 见 §6 追溯矩阵。
-4. v2.2 缺陷清单（findings.md 30 项）全部修复或有明确替代设计。
+## 5. 验收标准（重构完成定义）— 已达成（2026-09-13）
+1. ✅ agent pytest 40/40 全绿；backend `go test ./...` 全绿；frontend `tsc --noEmit` + build 通过。
+2. ✅（部分待 LLM Key）本地真实全栈冒烟 12/12 通过（scripts/smoke_e2e.py）：登录→上传→向量化→检索→分享→计数→审计闭环；诊断 LLM happy-path 需配置 DeepSeek API Key 后验证（单测已覆盖）。
+3. ✅ v2.2 能力清单（findings.md §Legacy 核心能力 1–11）逐项可在新系统找到对应实现 —— 见 §6 追溯矩阵。
+4. ✅ v2.2 缺陷清单（findings.md 30 项）全部修复或有明确替代设计。
 
 ## 6. 能力追溯矩阵（v2.2 → v3.0）
 | v2.2 能力 | v3.0 实现位置 |

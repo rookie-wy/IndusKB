@@ -45,3 +45,9 @@
   - axios 封装：token 注入、401 跳登录、统一错误提示；TS 类型与后端契约一一对应
   - npm run build（tsc --noEmit + vite build）通过；antd/react vendor 分包
   - 修复：import.meta.env 类型声明、Drawer→Modal、vite.config ESM 路径（@types/node）
+
+- [x] 阶段5 部署工程化：Dockerfile×3、deploy/docker-compose.yml（6 服务+健康检查+共享卷）、Makefile、CI、.env.example、README、docs/API.md（4a65516）
+- [x] 阶段6 端到端验证（9cfc4b0）：本地全栈（Go+Agent+MySQL+Redis+Chroma）冒烟 12/12 通过
+  - 验证中发现并修复：finalize 节点空返回导致 LangGraph InvalidUpdateError 500；diagnose 异常收敛 JSON 信封；/internal/health 支持 POST；HF 离线需 import 前设置（agent/__init__.py 引导，transformers _patch_mistral_regex 会联网）；迁移 user_id/engineer_id 放宽 64；compose Chroma 端口 8001:8000 + /data 卷
+  - 回归：agent pytest 40/40、go test 全绿、frontend tsc 干净
+- 全部 6 阶段完成，重构收官 ✅

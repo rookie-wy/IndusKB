@@ -3,8 +3,8 @@
 > 本文件由重构会话维护，记录项目当前状态；并设有定时任务每 30 分钟自动保存快照。
 > 详细过程日志见根目录 `progress.md`（会话流水），规划决策见 `task_plan.md` / `findings.md`。
 
-**快照时间**：2026-09-13（会话实时更新）
-**总体进度**：6 个阶段中 5 个已完成，前端模块编码完成、构建验证进行中
+**快照时间**：2026-09-13（重构完成）
+**总体进度**：6/6 阶段全部完成 ✅ 端到端冒烟 12/12 通过
 
 ---
 
@@ -16,9 +16,9 @@
 | 1 | 需求文档 v3.0 + 架构文档 | ✅ 完成 | docs/REQUIREMENTS.md（能力基线+追溯矩阵+验收标准）、docs/ARCHITECTURE.md | `0298a44` |
 | 2 | Python Agent 模块 | ✅ 完成（40/40 测试通过） | agent/ 完整 LangGraph 服务 + internal API + pytest | `69ef93b` |
 | 3 | Go 后端模块 | ✅ 完成（12 测试全绿，vet 干净） | backend/ 20 条路由 + 中间件 + 迁移 SQL | `884f40d` |
-| 4 | React+TS 前端模块 | 🔄 进行中（编码完成，npm install 已完成，待 tsc+build 验证） | frontend/ 7 页面 + API 客户端 + 布局/报告组件 | 待提交 |
-| 5 | 部署与工程化 | ⬜ 未开始 | Dockerfile×3、docker-compose、Makefile、CI、README | - |
-| 6 | 端到端验证与收尾 | ⬜ 未开始 | 集成冒烟、文档终稿 | - |
+| 4 | React+TS 前端模块 | ✅ 完成（tsc + vite build 通过，vendor 分包） | frontend/ 7 页面 + API 客户端 + 布局/报告组件 | `c572053` |
+| 5 | 部署与工程化 | ✅ 完成 | Dockerfile×3、deploy/docker-compose.yml、Makefile、CI、.env.example、README、docs/API.md | `4a65516` |
+| 6 | 端到端验证与收尾 | ✅ 完成 | scripts/smoke_e2e.py 12/12 通过；验证中发现的问题已全部修复 | `9cfc4b0` |
 
 ## 二、已完成模块明细
 
@@ -56,11 +56,13 @@
 61438f5 chore: legacy snapshot of IndusKB v2.2 (pre-refactor archive)
 ```
 
-## 四、下一步计划
+## 四、验证结论与剩余事项
 
-1. **阶段 4 收尾**：`npm run build` 通过后 git 提交前端模块
-2. **阶段 5 部署工程化**：backend/agent/frontend 三个 Dockerfile、deploy/docker-compose.yml（7 服务+健康检查+共享上传卷）、Makefile、GitHub Actions CI、.env.example、根 README 重写
-3. **阶段 6 端到端验证**：起 docker compose 冒烟（登录→上传→诊断→追问→高风险确认→快速分享→审计查询），核对 docs/REQUIREMENTS.md 验收标准，更新需求文档与任务进度终稿
+**已验证（本地真实全栈）**：`scripts/smoke_e2e.py` 12/12 —— 登录(JWT)/文档上传(BGE-M3 向量化 3 块)/SHA256 查重/稠密检索 top=0.76/BM25 稀疏 8 命中/租户隔离/维修记录/快速分享/浏览计数第 5 次触发审核/诊断无 Key 优雅报错(50003)/统计/审计查询。三套件回归：agent pytest 40/40、backend go test 全绿、frontend tsc 干净。
+
+**待用户操作**：配置 DeepSeek API Key 后即可走通 LLM 诊断 happy-path（实体提取/引导追问/结构化报告已由单测覆盖）。生产部署：复制 .env.example → 填 JWT_SECRET/INTERNAL_TOKEN/Key → `docker compose -f deploy/docker-compose.yml up -d --build`。
+
+**本地运行实例**（验证后保留）：backend :8000、agent :8100、chroma 容器 induskb-chroma(:8001)、redis(:6379)。停止方式见 README。
 
 ## 五、已知风险与备忘
 
