@@ -17,10 +17,13 @@ services:
       timeout: 3s
       retries: 20
     ports:
-      - "3306:3306"
+      # 仅绑定回环地址：数据库/缓存不应暴露到公网。
+      # 需要从其他主机访问时显式设置 MYSQL_BIND / REDIS_BIND。
+      - "${MYSQL_BIND:-127.0.0.1}:3306:3306"
 
   redis:
     image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redis_data:/data
     healthcheck:
@@ -29,11 +32,13 @@ services:
       timeout: 3s
       retries: 20
     ports:
-      - "6379:6379"
+      - "${REDIS_BIND:-127.0.0.1}:6379:6379"
 
   chroma:
-    # 生产建议固定到与 agent 依赖匹配的版本
-    image: chromadb/chroma:latest
+    # 固定版本，且与 agent 侧 chromadb 客户端（requirements.txt 中 1.5.9）保持一致。
+    # latest 会让构建不可复现；服务端/客户端大版本不一致时 collection 的
+    # where 过滤与 hnsw:space 参数语义可能变化，导致检索静默失真。
+    image: chromadb/chroma:1.5.9
     environment:
       IS_PERSISTENT: "TRUE"
       ANONYMIZED_TELEMETRY: "FALSE"
@@ -45,7 +50,7 @@ services:
       timeout: 3s
       retries: 30
     ports:
-      - "8001:8000"
+      - "${CHROMA_BIND:-127.0.0.1}:8001:8000"
 
   agent:
     build:
@@ -96,8 +101,13 @@ services:
       AGENT_TIMEOUT_SEC: ${AGENT_TIMEOUT_SEC:-120}
       UPLOAD_DIR: /data/agent-data/uploads
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-50}
+      MAX_BODY_KB: ${MAX_BODY_KB:-1024}
+      # 反代网段：默认信任私有网段（nginx 容器），使按 IP 限流既能取到真实客户端 IP,
+      # 又能拒绝客户端伪造的 X-Forwarded-For。设为 none 表示不信任任何代理。
+      PROXY_TRUSTED_CIDRS: ${PROXY_TRUSTED_CIDRS:-}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost}
-      ADMIN_DEFAULT_PASSWORD: ${ADMIN_DEFAULT_PASSWORD:-}
+      # 生产必须显式注入强口令：留空会回退到内置 admin123，属于高危默认凭据。
+      ADMIN_DEFAULT_PASSWORD: ${ADMIN_DEFAULT_PASSWORD:?请在 .env 中配置 ADMIN_DEFAULT_PASSWORD}
       MIGRATIONS_DIR: /app/migrations
     volumes:
       - agent_data:/data/agent-data
@@ -109,18 +119,47 @@ services:
       agent:
         condition: service_started
     ports:
-      - "8000:8000"
+      - "${BACKEND_BIND:-127.0.0.1}:8000:8000"
+    healthcheck:
+      # 用 /livez（纯存活）而非 /healthz：后者含下游依赖探测，
+      # agent 短暂不可用会返回 503 并把 backend 判为不健康，连带阻塞 frontend 启动。
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/livez >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
 
   frontend:
     build:
       context: ../frontend
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     ports:
       - "${FRONTEND_PORT:-80}:80"
+
+  # ---- 可选：监控（不参与默认拓扑，需显式启用 --profile monitoring）----
+  # 默认 `docker compose up` 仍是 6 服务；启用后为 7 服务。
+  prometheus:
+    profiles: ["monitoring"]
+    # 固定版本，避免升级引入规则语法/指标语义变化导致告警静默失效
+    image: prom/prometheus:v3.0.1
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+    ports:
+      - "${PROMETHEUS_BIND:-127.0.0.1}:9090:9090"
+    depends_on:
+      backend:
+        condition: service_healthy
 
 volumes:
   mysql_data:
   redis_data:
   chroma_data:
   agent_data:
+  prometheus_data:

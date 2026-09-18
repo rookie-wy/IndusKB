@@ -38,6 +38,16 @@ jobs:
       - name: Vet
         working-directory: backend
         run: go vet ./...
+      - name: Check formatting
+        working-directory: backend
+        # 格式漂移会让后续 diff 混入无关改动，直接阻断
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "以下文件未通过 gofmt："
+            echo "$unformatted"
+            exit 1
+          fi
       - name: Test
         working-directory: backend
         run: go test ./...
@@ -56,3 +66,37 @@ jobs:
       - name: Build
         working-directory: frontend
         run: npm run build
+
+  ops:
+    name: Ops (告警规则 + compose)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install PyYAML
+        run: pip install pyyaml
+      - name: Check alert rules reference registered metrics
+        run: python scripts/check_alerts.py
+      - name: Install promtool
+        run: |
+          set -euo pipefail
+          VERSION=3.0.1
+          curl -sSL "https://github.com/prometheus/prometheus/releases/download/v${VERSION}/prometheus-${VERSION}.linux-amd64.tar.gz" \
+            | tar -xz "prometheus-${VERSION}.linux-amd64/promtool"
+          sudo mv "prometheus-${VERSION}.linux-amd64/promtool" /usr/local/bin/promtool
+      - name: promtool check rules / config
+        run: |
+          promtool check rules deploy/prometheus/alerts.yml
+          # prometheus.yml 里的 rule_files 是容器内路径，CI 中补位后再校验整份配置，
+          # 否则 check config 会因找不到规则文件而失败（与配置本身无关）。
+          sudo mkdir -p /etc/prometheus
+          sudo cp deploy/prometheus/alerts.yml /etc/prometheus/alerts.yml
+          promtool check config deploy/prometheus/prometheus.yml
+      - name: Validate docker-compose
+        env:
+          INTERNAL_TOKEN: ci-token
+          JWT_SECRET: ci-secret
+          ADMIN_DEFAULT_PASSWORD: ci-password
+        run: docker compose -f deploy/docker-compose.yml config --quiet

@@ -1,0 +1,128 @@
+# IndusKB 告警规则
+#
+# 全部基于 backend /metrics 实际暴露的指标（internal/infra/metrics）：
+#   up{job="induskb-backend"}                             进程存活
+#   induskb_http_requests_total{method,path,status}       HTTP 请求数（path 为路由模板）
+#   induskb_http_request_duration_seconds_bucket           HTTP 耗时直方图
+#   induskb_agent_calls_total{op,result}                  agent 调用次数
+#   induskb_agent_call_duration_seconds_bucket             agent 调用耗时
+#   induskb_agent_breaker_state                            熔断状态 0=closed 1=half-open 2=open
+#
+# 分母统一用 clamp_min(..., 1e-9) 兜底：窗口内无请求时避免出现 NaN/Inf 造成规则永久沉默。
+
+groups:
+  - name: induskb-availability
+    rules:
+      - alert: IndusKBBackendDown
+        expr: up{job="induskb-backend"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: gateway
+        annotations:
+          summary: "IndusKB 后端不可达"
+          description: "Prometheus 连续 2 分钟无法抓取 backend:8000/metrics。检查容器状态与端口监听。"
+          runbook: "docs/ARCHITECTURE.md §7 安全设计 / §8 可观测性"
+
+      # 熔断打开意味着 agent 连续失败达到阈值，诊断链路已不可用。
+      - alert: IndusKBAgentBreakerOpen
+        expr: induskb_agent_breaker_state >= 2
+        for: 1m
+        labels:
+          severity: critical
+          component: agent
+        annotations:
+          summary: "agent 调用熔断器已打开"
+          description: "backend → agent 熔断打开超过 1 分钟，诊断/入库/分享全部不可用。优先检查 agent 容器与 LLM 凭据。"
+          runbook: "docs/PROGRESS.md §五 已知限制"
+
+      - alert: IndusKBAgentBreakerHalfOpen
+        expr: induskb_agent_breaker_state == 1
+        for: 5m
+        labels:
+          severity: warning
+          component: agent
+        annotations:
+          summary: "agent 熔断器长期处于半开状态"
+          description: "半开探测持续 5 分钟未能恢复为 closed，说明 agent 仍在持续失败。"
+
+  - name: induskb-errors
+    rules:
+      # LLM 凭据缺失/失效会让诊断返回 50003（HTTP 502）；单独告警以便与普通 5xx 区分。
+      - alert: IndusKBLLMUnavailable
+        expr: increase(induskb_http_requests_total{status="502"}[10m]) > 3
+        for: 5m
+        labels:
+          severity: warning
+          component: llm
+        annotations:
+          summary: "LLM 相关请求持续失败"
+          description: "10 分钟内 502 超过 3 次。多为 DEEPSEEK_API_KEY / OPENAI_API_KEY 缺失或额度耗尽，请核对 .env。"
+
+      - alert: IndusKBHttp5xxRateHigh
+        expr: |
+          sum(rate(induskb_http_requests_total{status=~"5.."}[5m]))
+            / clamp_min(sum(rate(induskb_http_requests_total[5m])), 1e-9) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          component: gateway
+        annotations:
+          summary: "HTTP 5xx 比例超过 5%"
+          description: "近 5 分钟 5xx 占比 {{ $value | humanizePercentage }}。结合 trace_id 在访问日志中定位。"
+
+      - alert: IndusKBAgentCallFailureRateHigh
+        expr: |
+          sum(rate(induskb_agent_calls_total{result="failure"}[5m]))
+            / clamp_min(sum(rate(induskb_agent_calls_total[5m])), 1e-9) > 0.2
+        for: 5m
+        labels:
+          severity: warning
+          component: agent
+        annotations:
+          summary: "agent 调用失败率超过 20%"
+          description: "近 5 分钟失败率 {{ $value | humanizePercentage }}，尚未触达熔断阈值但已明显异常。"
+
+  - name: induskb-latency
+    rules:
+      # 诊断链路本身耗时较长（含 RAG + 多次 LLM），阈值放宽到 30s；
+      # 超过该值通常是 LLM 超时或向量库不可用，而非正常推理。
+      - alert: IndusKBHttpLatencyHigh
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le, path) (rate(induskb_http_request_duration_seconds_bucket[10m]))
+          ) > 30
+        for: 10m
+        labels:
+          severity: warning
+          component: gateway
+        annotations:
+          summary: "接口 P95 耗时超过 30s（path={{ $labels.path }}）"
+          description: "P95 = {{ $value | humanizeDuration }}，请检查 agent 与 LLM 的响应时间。"
+
+      - alert: IndusKBAgentCallLatencyHigh
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le, op) (rate(induskb_agent_call_duration_seconds_bucket[10m]))
+          ) > 60
+        for: 10m
+        labels:
+          severity: warning
+          component: agent
+        annotations:
+          summary: "agent 调用 P95 超过 60s（op={{ $labels.op }}）"
+          description: "接近 AGENT_TIMEOUT_SEC（默认 120s）的一半，建议排查 agent 侧模型推理或外部依赖。"
+
+  - name: induskb-scrape-health
+    rules:
+      # 抓取本身异常（配置错误、目标标签漂移）会静默丢失全部业务指标，必须显式告警。
+      - alert: IndusKBScrapeStale
+        expr: |
+          (time() - max(timestamp(induskb_agent_breaker_state))) > 120
+        for: 5m
+        labels:
+          severity: warning
+          component: observability
+        annotations:
+          summary: "指标超过 2 分钟未更新"
+          description: "Prometheus 仍在运行但 backend 指标陈旧，监控可能已失效。"

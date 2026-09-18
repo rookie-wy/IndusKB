@@ -1,0 +1,31 @@
+# IndusKB Prometheus 抓取配置
+#
+# 使用方式（可选，默认 compose 拓扑不含监控组件）：
+#   docker compose -f deploy/docker-compose.yml --profile monitoring up -d
+# 然后访问 http://localhost:9090
+#
+# 指标来源：backend 的 /metrics（独立 Registry，业务指标 + runtime/进程指标）。
+# agent 不直接暴露 /metrics（仅 /internal/*，需 X-Internal-Token），
+# 其调用情况通过 backend 侧的 induskb_agent_* 指标观测，无需为监控单独开内部端口。
+#
+# 注意：仅抓取**实际部署存在**的目标。若把未部署的 exporter 写进配置，
+# `up == 0` 会持续触发误告警，反而掩盖真实故障。
+
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+  external_labels:
+    cluster: induskb
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  - job_name: induskb-backend
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["backend:8000"]
+        labels:
+          service: backend
+          component: gateway
