@@ -9,6 +9,8 @@ trace_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("trace_id", d
 
 
 class JsonFormatter(logging.Formatter):
+    _RESERVED = ("ts", "level", "logger", "msg", "trace_id", "exc")
+
     def format(self, record: logging.LogRecord) -> str:
         payload = {
             "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
@@ -21,7 +23,9 @@ class JsonFormatter(logging.Formatter):
             payload["exc"] = self.formatException(record.exc_info)
         extra = getattr(record, "extra_fields", None)
         if isinstance(extra, dict):
-            payload.update(extra)
+            # 不允许 extra_fields 覆盖保留字段：否则一条日志可能改掉自己的
+            # level/trace_id（排查时误导），例如 extra_fields={"level": "INFO"}。
+            payload.update({k: v for k, v in extra.items() if k not in self._RESERVED})
         return json.dumps(payload, ensure_ascii=False)
 
 

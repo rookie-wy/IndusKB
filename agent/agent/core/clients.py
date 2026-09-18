@@ -6,9 +6,9 @@
 """
 from __future__ import annotations
 
-import logging
 import os
 import threading
+import time
 from typing import Any
 
 import litellm
@@ -20,6 +20,30 @@ from tenacity import Retrying, retry_if_exception_type, stop_after_attempt, wait
 from agent.core.config import get_settings
 from agent.core.exceptions import InfrastructureException, LLMException
 from agent.core.logging_config import logger
+from agent.core.usage import record_usage
+
+# ---------------------------------------------------------------------------
+# 可重试的异常集合
+# ---------------------------------------------------------------------------
+# 修复：原先写的是内建 ConnectionError / TimeoutError，但 litellm 抛出的
+# APIConnectionError / Timeout 继承自 openai.* → APIError → Exception，
+# **并不继承内建异常**，因此重试条件永远不成立，tenacity 重试实为死代码。
+# 这里显式收集 litellm 的网络类异常（缺失的项在 import 时忽略）。
+_RETRYABLE_EXCEPTIONS: tuple[type[BaseException], ...] = (ConnectionError, TimeoutError)
+try:  # pragma: no cover - 取决于 litellm 版本导出的异常名
+    from litellm import exceptions as _litellm_exc
+
+    _extra: list[type[BaseException]] = []
+    for _name in ("APIConnectionError", "Timeout", "APITimeoutError", "RateLimitError",
+                  "ServiceUnavailableError", "InternalServerError"):
+        _exc = getattr(_litellm_exc, _name, None)
+        if isinstance(_exc, type) and issubclass(_exc, BaseException):
+            _extra.append(_exc)
+    if _extra:
+        _RETRYABLE_EXCEPTIONS = tuple(dict.fromkeys((*_RETRYABLE_EXCEPTIONS, *_extra)))
+except Exception:  # noqa: BLE001 - 无法导入时退回内建异常集合
+    pass
+
 
 # ---------------------------------------------------------------------------
 # LLM 网关：熔断（外层）→ 多模型降级 + 指数退避重试（内层）
@@ -46,6 +70,7 @@ class LLMClient:
 
     def _call_once(self, model: str, messages: list[dict], temperature: float, max_tokens: int,
                    response_format: dict | None) -> str:
+        started = time.monotonic()
         resp = litellm.completion(
             model=model,
             messages=messages,
@@ -55,10 +80,41 @@ class LLMClient:
             timeout=self._timeout,
             response_format=response_format,
         )
+        elapsed_ms = (time.monotonic() - started) * 1000
         content = resp.choices[0].message.content
+        self._record_usage(model, resp, elapsed_ms)
         if content is None:
             raise LLMException(f"模型 {model} 返回空内容")
         return content
+
+    @staticmethod
+    def _record_usage(model: str, resp: Any, elapsed_ms: float) -> None:
+        """采集 token/费用/耗时（不参与业务逻辑，失败不得影响主流程）。
+
+        用量由 agent 采集后随响应返回给网关，最终写入业务库 cost_records
+        （agent 不直接写业务库，见 ARCHITECTURE §2）。
+        """
+        try:
+            raw_usage = getattr(resp, "usage", None)
+            prompt_tokens = int(getattr(raw_usage, "prompt_tokens", 0) or 0)
+            completion_tokens = int(getattr(raw_usage, "completion_tokens", 0) or 0)
+            try:
+                cost = float(litellm.completion_cost(completion_response=resp) or 0.0)
+            except Exception:  # noqa: BLE001 —— 模型单价未收录时无成本数据
+                cost = 0.0
+            record_usage(model, prompt_tokens, completion_tokens, cost)
+            logger.info(
+                "LLM 调用完成",
+                extra={"extra_fields": {
+                    "model": model,
+                    "elapsed_ms": round(elapsed_ms, 1),
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "cost": cost,
+                }},
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("LLM 用量采集失败", extra={"extra_fields": {"error": str(exc)}})
 
     def _with_fallback(self, messages: list[dict], temperature: float, max_tokens: int,
                        response_format: dict | None) -> str:
@@ -68,7 +124,7 @@ class LLMClient:
                 for attempt in Retrying(
                     stop=stop_after_attempt(3),
                     wait=wait_exponential(multiplier=1, min=1, max=10),
-                    retry=retry_if_exception_type((ConnectionError, TimeoutError)),
+                    retry=retry_if_exception_type(_RETRYABLE_EXCEPTIONS),
                     reraise=True,
                 ):
                     with attempt:
@@ -187,19 +243,66 @@ class RerankerClient:
 
 
 class OcrClient:
+    """PaddleOCR 封装，兼容 3.x（当前依赖）与 2.x 的构造参数及结果结构。
+
+    修复：原实现固定使用 2.x 的参数（use_angle_cls/use_gpu/show_log）与
+    `engine.ocr(img, cls=True)` + 两层嵌套结果解析。PaddleOCR 3.x 已移除这些
+    构造参数、`cls` 关键字并把 `ocr()` 标记为废弃转发到 `predict()`，
+    结果是构造阶段即抛 TypeError，OCR 通道（图片解析与扫描件降级）完全不可用。
+    """
+
     def __init__(self) -> None:
         from paddleocr import PaddleOCR
 
-        self.engine = PaddleOCR(use_angle_cls=True, lang="ch", use_gpu=False, show_log=False)
+        try:  # PaddleOCR 3.x
+            self.engine = PaddleOCR(
+                lang="ch",
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                use_textline_orientation=True,
+            )
+            self._api = "v3"
+        except TypeError:  # PaddleOCR 2.x
+            self.engine = PaddleOCR(use_angle_cls=True, lang="ch", use_gpu=False, show_log=False)
+            self._api = "v2"
 
     def extract(self, image_path: str) -> str:
+        if self._api == "v3":
+            return self._extract_v3(image_path)
+        return self._extract_v2(image_path)
+
+    def _extract_v3(self, image_path: str) -> str:
+        results = self.engine.predict(image_path)
+        lines: list[str] = []
+        for res in results or []:
+            texts = None
+            # 3.x 结果对象同时支持属性与映射式访问，做双重兼容
+            for getter in (lambda r: r.get("rec_texts"), lambda r: getattr(r, "rec_texts", None)):
+                try:
+                    texts = getter(res)
+                except Exception:  # noqa: BLE001
+                    texts = None
+                if texts:
+                    break
+            if not texts and isinstance(res, dict):
+                texts = res.get("rec_texts")
+            lines.extend(str(t) for t in (texts or []) if str(t).strip())
+        return "\n".join(lines)
+
+    def _extract_v2(self, image_path: str) -> str:
         result = self.engine.ocr(image_path, cls=True)
         lines: list[str] = []
         for page in result or []:
             for line in page or []:
-                if line and len(line) >= 2 and line[1]:
-                    lines.append(str(line[1][0]))
-        return "\n".join(lines)
+                # 结构为 [box, (text, score)]；对异常结构保持宽容，避免解析崩溃
+                if not (isinstance(line, (list, tuple)) and len(line) >= 2):
+                    continue
+                payload = line[1]
+                if isinstance(payload, (list, tuple)) and payload:
+                    lines.append(str(payload[0]))
+                elif isinstance(payload, str):
+                    lines.append(payload)
+        return "\n".join(ln for ln in lines if ln.strip())
 
 
 # ---------------------------------------------------------------------------

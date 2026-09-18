@@ -18,6 +18,10 @@ def simple_answer_node(state: DiagnoseState) -> dict:
         "final_result": {
             "entity": state.get("fault_entity"),
             "answer": answer,
+            # summary 与 rag 路径保持同一形状：前端报告组件与 Go 侧高风险审计的
+            # original_suggestion 都优先读取 result.summary，缺失会导致直答场景
+            # 报告区空白、审计建议退化为整段 JSON。
+            "summary": answer,
             "method": "simple_qa",
         },
     }

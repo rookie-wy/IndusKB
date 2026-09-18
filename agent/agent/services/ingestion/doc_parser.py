@@ -33,23 +33,46 @@ def _parse_pdf(path: Path) -> str:
 
 
 def _parse_pdf_mineru(path: Path) -> str:
-    """MinerU（magic-pdf 1.x）解析；任何失败返回空串交由上层降级。"""
+    """MinerU（magic-pdf 1.x）解析；任何失败返回空串交由上层降级。
+
+    修复：原实现调用 `dataset.apply(lambda ds: ds.classify() and ds.analyze())` 并读取
+    `result.md_content`。magic_pdf 1.x 的 `PymuDocDataset` **没有 `analyze` 方法**，
+    解析结果也必须经 `pipe_*_mode(...).get_markdown(...)` 获取，因此该分支必然抛
+    AttributeError 静默降级——日志还谎称"MinerU 无有效输出"。现按官方 1.x 流程实现，
+    并把失败原因如实上报（缺模型/缺 ultralytics 等），便于部署时判断是否装了 MinerU 依赖。
+    """
     try:
-        import fitz  # PyMuPDF
+        import fitz  # noqa: F401  PyMuPDF：magic_pdf 的 PDF 后端
+        from magic_pdf.config.enums import SupportedPdfParseMethod
         from magic_pdf.data.data_reader_writer import FileBasedDataWriter
         from magic_pdf.data.dataset import PymuDocDataset
+        from magic_pdf.model.doc_analyze_by_custom_model import doc_analyze
 
         pdf_bytes = path.read_bytes()
         dataset = PymuDocDataset(pdf_bytes)
-        result = dataset.apply(lambda ds: ds.classify() and ds.analyze())  # 版面分析
-        md_writer = FileBasedDataWriter(str(path.parent))
-        md_content = result.md_content if hasattr(result, "md_content") else None
+        image_writer = FileBasedDataWriter(str(path.parent))
+
+        if dataset.classify() == SupportedPdfParseMethod.OCR:
+            infer_result = dataset.apply(doc_analyze, ocr=True)
+            pipe_result = infer_result.pipe_ocr_mode(image_writer)
+        else:
+            infer_result = dataset.apply(doc_analyze, ocr=False)
+            pipe_result = infer_result.pipe_txt_mode(image_writer)
+
+        md_content = pipe_result.get_markdown(str(path.parent))
         if not md_content:
             return ""
+        md_writer = FileBasedDataWriter(str(path.parent))
         md_writer.write(f"{path.stem}.minerd.md", md_content.encode("utf-8"))
         return md_content
     except Exception as exc:  # noqa: BLE001 —— MinerU 可选组件，失败静默降级
-        logger.warning("MinerU 解析不可用", extra={"extra_fields": {"error": str(exc)}})
+        # 原因同时写入日志消息与结构化字段：前者保证 docker logs / 纯文本 sink 也能直接看出
+        # 是「缺 ultralytics」还是「缺模型权重」，后者供日志系统检索。
+        reason = f"{type(exc).__name__}: {exc}"
+        logger.warning(
+            f"MinerU 解析不可用（{type(exc).__name__}），回退 pdfplumber",
+            extra={"extra_fields": {"file": path.name, "error": reason}},
+        )
         return ""
 
 
@@ -123,14 +146,19 @@ def _parse_xlsx(path: Path) -> str:
     try:
         import openpyxl
 
+        # read_only 模式会持有文件句柄，必须显式 close；
+        # 原实现未关闭，Windows 上会持续占用句柄并导致临时文件无法清理。
         workbook = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
-        parts: list[str] = []
-        for sheet in workbook.worksheets:
-            for row in sheet.iter_rows(values_only=True):
-                cells = [str(c).strip() if c is not None else "" for c in row]
-                if any(cells):
-                    parts.append(" | ".join(cells))
-        return "\n".join(parts)
+        try:
+            parts: list[str] = []
+            for sheet in workbook.worksheets:
+                for row in sheet.iter_rows(values_only=True):
+                    cells = [str(c).strip() if c is not None else "" for c in row]
+                    if any(cells):
+                        parts.append(" | ".join(cells))
+            return "\n".join(parts)
+        finally:
+            workbook.close()
     except Exception as exc:  # noqa: BLE001
         raise UnsupportedFormatError(f"xlsx 解析失败：{exc}") from exc
 

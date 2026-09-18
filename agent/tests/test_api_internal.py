@@ -2,20 +2,11 @@
 from __future__ import annotations
 
 import pytest
-from fastapi.testclient import TestClient
-
-from agent.api.app import create_app
-from agent.core.config import get_settings
 
 TOKEN = "test-internal-token"
 HEADERS = {"X-Internal-Token": TOKEN}
 
-
-@pytest.fixture
-def client(monkeypatch):
-    get_settings.cache_clear()
-    app = create_app()
-    return TestClient(app)
+# client 夹具定义在 conftest.py，供各测试模块复用
 
 
 def test_diagnose_requires_token(client):
@@ -94,11 +85,13 @@ def test_quick_share(client, monkeypatch, fake_redis):
 
 def test_case_view_counter(client, monkeypatch, fake_redis):
     monkeypatch.setattr("agent.services.ingestion.quick_share.get_redis", lambda: fake_redis)
+    # notify_review 仅在恰好达到阈值（第 5 次）时触发一次；
+    # 修复前为 `views >= 5`，第 6 次及以后每次浏览都会重复触发审核通知。
     for i in range(1, 7):
         resp = client.post("/internal/cases/view", json={"case_id": "case-9"}, headers=HEADERS)
         data = resp.json()["data"]
         assert data["views"] == i
-        assert data["notify_review"] == (i >= 5)
+        assert data["notify_review"] == (i == 5)
 
 
 def test_health_degraded_without_deps(client, monkeypatch):

@@ -9,16 +9,21 @@ _PROMPT = (
     "判断这些片段是否足以支撑一次可靠的故障诊断。只需回答「是」或「否」。"
 )
 
-# 兼容 LLM 可能输出的「是的」「YES」「是。」等变体
-_AFFIRMATIVE_PREFIXES = ("是", "yes", "y", "true", "sufficient", "suffisant")
+# 明确否定（优先判定）
+_NEGATIVE_PREFIXES = ("否", "不", "no", "n", "false", "insufficient", "not")
+# 肯定表述。注意：不能用单字母 "y" 作前缀——"you are wrong" 会因首字母被误判为充分。
+_AFFIRMATIVE_PREFIXES = ("是", "yes", "true", "sufficient", "suffisant", "yep", "yeah", "ok")
+_AFFIRMATIVE_EXACT = {"y", "✔", "✓"}
 
 
 def is_sufficient_reply(answer: str) -> bool:
     """判定 LLM 回复是否为肯定；仅当明确否定时返回 False。"""
-    normalized = (answer or "").strip().lower()
+    normalized = (answer or "").strip().lower().strip("。.!！?？ \t\n")
     if not normalized:
         return False
-    if normalized.startswith("否") or normalized.startswith("no"):
+    if normalized in _AFFIRMATIVE_EXACT:
+        return True
+    if any(normalized.startswith(p) for p in _NEGATIVE_PREFIXES):
         return False
     return any(normalized.startswith(p) for p in _AFFIRMATIVE_PREFIXES)
 

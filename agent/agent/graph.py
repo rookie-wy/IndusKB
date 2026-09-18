@@ -20,6 +20,18 @@ from agent.nodes.simple_answer import simple_answer_node
 from agent.state import DiagnoseState
 
 
+def after_entity_extraction(state: DiagnoseState) -> str:
+    """实体提取失败时直接终结。
+
+    修复：原先 entity_extraction → classify 是**无条件边**，即使实体提取已置
+    status=error，classify 仍会再调用一次 LLM（在无 API Key / 熔断打开时是又一次
+    必然失败的外部调用，还会额外计入熔断失败数），白白拉长故障响应时间。
+    """
+    if state.get("status") == "error":
+        return "finalize"
+    return "classify"
+
+
 def should_use_rag(state: DiagnoseState) -> str:
     if state.get("status") == "error":
         return "finalize"
@@ -49,7 +61,11 @@ def _build():
     builder.add_node("finalize", finalize_node)
 
     builder.set_entry_point("entity_extraction")
-    builder.add_edge("entity_extraction", "classify")
+    builder.add_conditional_edges(
+        "entity_extraction",
+        after_entity_extraction,
+        {"classify": "classify", "finalize": "finalize"},
+    )
     builder.add_conditional_edges(
         "classify",
         should_use_rag,

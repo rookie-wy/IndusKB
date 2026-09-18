@@ -58,6 +58,7 @@ class FakeChromaCollection:
         # docs: [{"id","chunk","metadata"}]
         self.docs = docs or []
         self.upserts: list[dict] = []
+        self.deletes: list[dict] = []
 
     def count(self):
         return len(self.docs)
@@ -86,7 +87,22 @@ class FakeChromaCollection:
     def upsert(self, ids=None, documents=None, embeddings=None, metadatas=None):
         self.upserts.append({"ids": ids, "documents": documents, "metadatas": metadatas})
         for i, cid in enumerate(ids or []):
+            self.docs = [d for d in self.docs if d["id"] != cid]
             self.docs.append({"id": cid, "chunk": documents[i], "metadata": metadatas[i]})
+
+    def delete(self, where=None):
+        """支持 {"$and":[{...},{...}]} 与单键过滤，模拟 Chroma 的 where 语义。"""
+        self.deletes.append(where or {})
+        clauses: list[dict] = []
+        if isinstance(where, dict) and "$and" in where:
+            clauses = list(where["$and"])
+        elif isinstance(where, dict):
+            clauses = [where]
+        for clause in clauses:
+            if not clause:
+                continue
+            key, value = next(iter(clause.items()))
+            self.docs = [d for d in self.docs if d["metadata"].get(key) != value]
 
 
 class FakeRedis:
@@ -123,3 +139,15 @@ def fake_chroma():
 @pytest.fixture
 def fake_redis():
     return FakeRedis()
+
+
+@pytest.fixture
+def client():
+    """FastAPI TestClient（清空 settings 缓存，保证读取测试环境变量）。"""
+    from fastapi.testclient import TestClient
+
+    from agent.api.app import create_app
+    from agent.core.config import get_settings
+
+    get_settings.cache_clear()
+    return TestClient(create_app())

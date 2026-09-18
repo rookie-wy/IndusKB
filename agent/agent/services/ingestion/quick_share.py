@@ -53,10 +53,15 @@ def register_view_counter(case_id: str) -> None:
 
 
 def increment_view(case_id: str) -> dict:
-    """浏览计数 +1；首次创建时补 TTL，防止过期后 INCR 重建出无 TTL 的 key。"""
+    """浏览计数 +1；首次创建时补 TTL，防止过期后 INCR 重建出无 TTL 的 key。
+
+    notify_review 仅在**首次**达到阈值时返回 True。
+    修复：原先用 `views >= threshold`，第 5 次之后每次浏览都会重复触发审核通知
+    （网关会据此反复通知知识工程师），现改为仅在恰好命中阈值时触发一次。
+    """
     redis = get_redis()
     key = f"{QUICK_SHARE_VIEWS_PREFIX}{case_id}"
     views = int(redis.incr(key) or 0)
     if views == 1:
         redis.expire(key, QUICK_SHARE_VIEW_TTL)
-    return {"views": views, "notify_review": views >= QUICK_SHARE_REVIEW_THRESHOLD}
+    return {"views": views, "notify_review": views == QUICK_SHARE_REVIEW_THRESHOLD}

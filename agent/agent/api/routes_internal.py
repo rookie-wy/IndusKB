@@ -4,7 +4,6 @@ from __future__ import annotations
 import uuid
 
 from fastapi import APIRouter, Depends, Request
-from fastapi import HTTPException as FastHTTPException
 
 from agent.api.app import verify_internal_token
 from agent.core.clients import get_chroma_collection, get_redis
@@ -12,6 +11,7 @@ from agent.core.config import get_settings
 from agent.core.constants import VECTOR_COLLECTION
 from agent.core.exceptions import AgentError
 from agent.core.logging_config import logger, trace_id_var
+from agent.core.usage import begin_usage, current_usage
 from agent.graph import run_diagnosis
 from agent.schemas.internal import (
     DiagnoseRequest,
@@ -62,6 +62,9 @@ def _to_response(state: DiagnoseState) -> DiagnoseResponse:
 
 @router.post("/diagnose", response_model=Envelope)
 def diagnose(req: DiagnoseRequest):
+    # 开启 LLM 用量累计：本次请求内所有 LLM 调用（实体提取/分类/HyDE/self-RAG/合成/反问）
+    # 的 token 与费用会随响应返回，由网关写入 cost_records 表。
+    begin_usage()
     try:
         state = run_diagnosis(_initial_state(req))
     except AgentError:
@@ -70,7 +73,11 @@ def diagnose(req: DiagnoseRequest):
         logger.error("诊断图执行异常", extra={"extra_fields": {"error": str(exc)}})
         raise AgentError(f"诊断执行失败：{exc}")
     data = _to_response(state)
-    return Envelope(data=data.model_dump(), trace_id=trace_id_var.get())
+    payload = data.model_dump()
+    usage = current_usage()
+    if usage is not None:
+        payload["usage"] = usage.to_dict()
+    return Envelope(data=payload, trace_id=trace_id_var.get())
 
 
 @router.post("/documents/ingest", response_model=Envelope)
