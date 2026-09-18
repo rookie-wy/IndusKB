@@ -61,7 +61,7 @@ make up                     # 等价于 docker compose -f deploy/docker-compose.
 | 告警规则 | `make check-alerts` | 9 条规则引用的指标均已注册 |
 | 端到端冒烟 | `python scripts/smoke_e2e.py` | 12/12 通过（需依赖服务就绪） |
 
-项目历经一轮全量缺陷排查：确认并修复 **47 项**缺陷（含前端登录不可用、OCR 通道不可用、MinerU 解析分支必然失败等 P0 问题），并按需求文档模块定义补全 **11 处「已定义但未实现/未接线」** 的功能。全部结论均附代码证据与回归测试，明细见 [docs/OPTIMIZATION.md](docs/OPTIMIZATION.md)。
+项目历经全量缺陷排查与模块补全：确认并修复 **47 项**缺陷（含前端登录不可用、OCR 通道不可用、MinerU 解析分支必然失败等 P0 问题），并补全 **11 处「文档已定义但未实现/未接线」** 的功能。所有结论均附代码证据与回归测试，明细见 [docs/OPTIMIZATION.md](docs/OPTIMIZATION.md)。
 
 ## 🧑‍💻 本地开发
 
