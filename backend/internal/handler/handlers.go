@@ -3,6 +3,8 @@ package handler
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -22,10 +24,10 @@ type Handlers struct {
 	Documents   *service.DocumentService
 	Cases       *service.CaseService
 	Health      *service.HealthService
-	StatsSvc   *service.StatsService
+	StatsSvc    *service.StatsService
 	Devices     *service.DeviceService
 	Records     *service.FaultRecordService
-	Audits      service.AuditRepoInterface
+	Audits      *service.AuditService
 	MySQLPinger func(ctx context.Context) error
 	RedisPinger func(ctx context.Context) error
 }
@@ -36,9 +38,26 @@ func (h *Handlers) userID(c *gin.Context) string { return c.GetString(domain.Con
 
 func (h *Handlers) traceID(c *gin.Context) string { return c.GetString(domain.ContextKeyTraceID) }
 
+const (
+	defaultPageLimit = 20
+	maxPageLimit     = 100
+)
+
+// pageParams 解析并**收敛**分页参数：非法/越界值回退默认值。
+// 修复：原先未做边界校验，?limit=-1 会生成 `LIMIT -1` 触发 MySQL 语法错误（500），
+// 而 ?limit=1000000 可被用于放大单次查询。
 func pageParams(c *gin.Context) (int, int) {
-	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "20"))
-	offset, _ := strconv.Atoi(c.DefaultQuery("offset", "0"))
+	limit, err := strconv.Atoi(c.DefaultQuery("limit", strconv.Itoa(defaultPageLimit)))
+	if err != nil || limit <= 0 {
+		limit = defaultPageLimit
+	}
+	if limit > maxPageLimit {
+		limit = maxPageLimit
+	}
+	offset, err := strconv.Atoi(c.DefaultQuery("offset", "0"))
+	if err != nil || offset < 0 {
+		offset = 0
+	}
 	return limit, offset
 }
 
@@ -169,12 +188,19 @@ func (h *Handlers) ConfirmHighRisk(c *gin.Context) {
 		response.Fail(c, err2app(err))
 		return
 	}
-	userID := req.UserID
-	if userID == "" {
-		userID = h.userID(c)
+	// 审计完整性：工号允许客户端填写（现场工号 ≠ 登录账号），但必须同时记录
+	// 已认证的登录身份，否则审计表可被伪造为任意操作员。
+	authedUser := h.userID(c)
+	auditUser := req.UserID
+	if auditUser == "" {
+		auditUser = authedUser
 	}
-	result, err := h.Diagnose.ConfirmHighRisk(c.Request.Context(), h.tenantID(c), userID,
-		req.SessionID, req.Comment, h.traceID(c))
+	comment := req.Comment
+	if auditUser != authedUser {
+		comment = fmt.Sprintf("%s（登录账号：%s）", comment, authedUser)
+	}
+	result, err := h.Diagnose.ConfirmHighRisk(c.Request.Context(), h.tenantID(c), auditUser,
+		req.SessionID, comment, h.traceID(c))
 	if err != nil {
 		response.Fail(c, err2app(err))
 		return
@@ -189,7 +215,7 @@ func (h *Handlers) ConfirmHighRisk(c *gin.Context) {
 
 func (h *Handlers) ListAudit(c *gin.Context) {
 	limit, offset := pageParams(c)
-	list, err := h.Audits.List(h.tenantID(c), limit, offset)
+	list, total, err := h.Audits.List(c.Request.Context(), h.tenantID(c), limit, offset)
 	if err != nil {
 		response.Fail(c, err2app(err))
 		return
@@ -202,7 +228,7 @@ func (h *Handlers) ListAudit(c *gin.Context) {
 			"user_comment": a.UserComment, "trace_id": a.TraceID, "created_at": a.CreatedAt.Format(time.RFC3339),
 		})
 	}
-	response.OK(c, gin.H{"items": items, "limit": limit, "offset": offset})
+	response.OK(c, gin.H{"items": items, "limit": limit, "offset": offset, "total": total})
 }
 
 // ---------------------------------------------------------------------------
@@ -219,9 +245,15 @@ func (h *Handlers) GetSession(c *gin.Context) {
 }
 
 // err2app 将 error 归一化为 *errs.AppError。
+// 使用 errors.As 而非类型断言，保证被 fmt.Errorf("%w") 包装过的错误仍能保留原始错误码
+// （原先的断言在包装场景下会退化成 50000，丢失 40100/40300/40400 等语义）。
 func err2app(err error) *errs.AppError {
-	if appErr, ok := err.(*errs.AppError); ok {
+	if err == nil {
+		return errs.Internal("unknown error", nil)
+	}
+	var appErr *errs.AppError
+	if errors.As(err, &appErr) {
 		return appErr
 	}
-	return errs.Internal(err.Error(), nil)
+	return errs.Internal("服务器内部错误", err)
 }

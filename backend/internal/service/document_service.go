@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,13 +91,24 @@ func (s *DocumentService) Upload(ctx context.Context, tenantID, filename, title 
 	}
 	contentHash := hex.EncodeToString(hasher.Sum(nil))
 
-	// 查重（租户内）
+	// 查重（租户内）。注意：若命中的是上次解析失败（status=failed）的文档，
+	// 不能直接返回 duplicate —— 否则同一文件永远无法重传。此时复用该文档 ID 重新入库。
+	reuseID := ""
 	if existing, err := s.docRepo.FindByHash(tenantID, contentHash); err == nil && existing != nil {
-		return &UploadResult{DocumentID: existing.ID, Title: existing.Title,
-			ChunksCount: existing.ChunksCount, Status: "duplicate"}, nil
+		if existing.Status != "failed" {
+			return &UploadResult{DocumentID: existing.ID, Title: existing.Title,
+				ChunksCount: existing.ChunksCount, Status: "duplicate"}, nil
+		}
+		reuseID = existing.ID
+		if title == "" {
+			title = existing.Title
+		}
 	}
 
-	documentID := uuid.NewString()
+	documentID := reuseID
+	if documentID == "" {
+		documentID = uuid.NewString()
+	}
 	// 归位文件：{uploadDir}/{tenant}/{documentID}{ext}
 	finalDir := filepath.Join(s.uploadDir, tenantID)
 	if err := os.MkdirAll(finalDir, 0o755); err != nil {
@@ -107,7 +119,12 @@ func (s *DocumentService) Upload(ctx context.Context, tenantID, filename, title 
 		return nil, errs.Internal("保存文件失败", err)
 	}
 
-	if err := s.docRepo.Insert(&domain.Document{
+	if reuseID != "" {
+		// 复用原记录的 ID/哈希（uk_documents_hash 唯一约束），仅把状态拉回 processing 重新解析
+		if err := s.docRepo.UpdateStatus(documentID, tenantID, "processing", 0); err != nil {
+			return nil, err
+		}
+	} else if err := s.docRepo.Insert(&domain.Document{
 		ID: documentID, TenantID: tenantID, Title: title,
 		FileURL: finalPath, DocType: "manual", Status: "processing",
 		Version: 1, ContentHash: contentHash,
@@ -128,14 +145,19 @@ func (s *DocumentService) Upload(ctx context.Context, tenantID, filename, title 
 	return &UploadResult{DocumentID: documentID, Title: title, ChunksCount: chunks, Status: "success"}, nil
 }
 
-func (s *DocumentService) List(ctx context.Context, tenantID string, limit, offset int) ([]*domain.Document, error) {
-	if limit <= 0 || limit > 100 {
-		limit = 20
+// List 分页返回文档台账；同时返回总数供前端分页控件使用。
+func (s *DocumentService) List(ctx context.Context, tenantID string, limit, offset int) ([]*domain.Document, int, error) {
+	limit, offset = clampPage(limit, offset)
+	types := []string{"manual"}
+	list, err := s.docRepo.ListByTypes(tenantID, types, limit, offset)
+	if err != nil {
+		return nil, 0, err
 	}
-	if offset < 0 {
-		offset = 0
+	total, err := s.docRepo.CountByTypes(tenantID, types)
+	if err != nil {
+		return nil, 0, err
 	}
-	return s.docRepo.ListByTypes(tenantID, []string{"manual"}, limit, offset)
+	return list, total, nil
 }
 
 func (s *DocumentService) Get(ctx context.Context, tenantID, id string) (*domain.Document, error) {
@@ -226,14 +248,67 @@ func (s *CaseService) QuickShare(ctx context.Context, in QuickShareInput) (*Quic
 	return &QuickShareResult{CaseID: caseID, Status: "published", ChunksCount: chunks}, nil
 }
 
-func (s *CaseService) List(ctx context.Context, tenantID string, limit, offset int) ([]*domain.Document, error) {
+// GetCaseResult 案例详情 + 审核提示。
+type GetCaseResult struct {
+	Document     *domain.Document
+	Views        int
+	NotifyReview bool
+}
+
+// GetCase 返回案例详情，并为**临时案例**记录一次浏览。
+//
+// A13「快速分享 → 24h 内被查看 ≥5 次自动进入审核流程」的触发点就在这里：
+// 只有 tmp_case 需要累计浏览（正式 case 已通过审核）。
+// 浏览计数失败不应阻断详情展示，故降级为 0 并仅记录日志。
+func (s *CaseService) GetCase(ctx context.Context, tenantID, caseID string) (*GetCaseResult, error) {
+	doc, err := s.docRepo.FindByID(caseID, tenantID)
+	if err != nil {
+		if repository.IsNoRows(err) {
+			return nil, errs.NotFound("案例不存在")
+		}
+		return nil, err
+	}
+	if doc.DocType != "case" && doc.DocType != "tmp_case" {
+		return nil, errs.NotFound("案例不存在")
+	}
+
+	out := &GetCaseResult{Document: doc}
+	if doc.DocType != "tmp_case" {
+		return out, nil
+	}
+	view, err := s.agent.RecordCaseView(ctx, agentclient.AgentCaseViewRequest{CaseID: caseID})
+	if err != nil {
+		log.Printf("案例浏览计数失败（不影响详情返回）case=%s: %v", caseID, err)
+		return out, nil
+	}
+	out.Views = view.Views
+	out.NotifyReview = view.NotifyReview
+	return out, nil
+}
+
+func (s *CaseService) List(ctx context.Context, tenantID string, limit, offset int) ([]*domain.Document, int, error) {
+	limit, offset = clampPage(limit, offset)
+	types := []string{"case", "tmp_case"}
+	list, err := s.docRepo.ListByTypes(tenantID, types, limit, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	total, err := s.docRepo.CountByTypes(tenantID, types)
+	if err != nil {
+		return nil, 0, err
+	}
+	return list, total, nil
+}
+
+// clampPage 收敛分页参数（服务层兜底，防止绕过 handler 校验的调用方）。
+func clampPage(limit, offset int) (int, int) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
 	if offset < 0 {
 		offset = 0
 	}
-	return s.docRepo.ListByTypes(tenantID, []string{"case", "tmp_case"}, limit, offset)
+	return limit, offset
 }
 
 func mapDefault(v, def string) string {

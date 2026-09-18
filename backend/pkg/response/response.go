@@ -33,9 +33,15 @@ func Fail(c *gin.Context, appErr *errs.AppError) {
 	if status == 0 {
 		status = http.StatusInternalServerError
 	}
+	// 5xx 只回显安全的摘要信息，避免把 SQL / LLM / 依赖栈细节泄露给调用方；
+	// 详细原因通过 trace_id 关联服务端日志定位。
+	msg := appErr.Error()
+	if appErr.Code >= 50000 {
+		msg = appErr.Message
+	}
 	c.JSON(status, Envelope{
 		Code:    appErr.Code,
-		Message: appErr.Error(),
+		Message: msg,
 		Data:    nil,
 		TraceID: c.GetString("trace_id"),
 	})

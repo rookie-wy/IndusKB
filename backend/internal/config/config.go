@@ -22,7 +22,7 @@ type Config struct {
 	AgentBaseURL    string
 	AgentTimeoutSec int
 
-	UploadDir  string
+	UploadDir   string
 	MaxUploadMB int
 	AllowedExts []string
 
@@ -32,6 +32,14 @@ type Config struct {
 
 	RateLimitRPS   float64
 	RateLimitBurst int
+
+	// StatsCacheSec 看板统计缓存 TTL（秒）；0 表示关闭缓存直接查询。
+	StatsCacheSec int
+
+	// TrustedProxies 可信反向代理网段（决定 c.ClientIP() 是否采信 X-Forwarded-For）。
+	// 留空则只信任私有网段；显式设为 ["none"] 表示不信任任何代理。
+	TrustedProxies []string
+	MaxBodyBytes   int64
 
 	AdminDefaultPassword string
 	MigrationsDir        string
@@ -97,6 +105,9 @@ func Load() (*Config, error) {
 		CORSOrigins:          getEnvList("CORS_ORIGINS", []string{"http://localhost:5173", "http://localhost:3000"}),
 		RateLimitRPS:         getEnvFloat("RATE_LIMIT_RPS", 20),
 		RateLimitBurst:       getEnvInt("RATE_LIMIT_BURST", 40),
+		StatsCacheSec:        getEnvInt("STATS_CACHE_SEC", 30),
+		TrustedProxies:       loadTrustedProxies(),
+		MaxBodyBytes:         int64(getEnvInt("MAX_BODY_KB", 1024)) << 10,
 		AdminDefaultPassword: os.Getenv("ADMIN_DEFAULT_PASSWORD"),
 		MigrationsDir:        getEnv("MIGRATIONS_DIR", "./migrations"),
 	}
@@ -110,10 +121,30 @@ func Load() (*Config, error) {
 	if cfg.InternalToken == "" && cfg.AppEnv == "production" {
 		return nil, fmt.Errorf("INTERNAL_TOKEN 必须在 production 环境显式配置（网关↔agent 内部调用鉴权）")
 	}
+	// 默认管理员口令属于最高危默认凭据（admin/admin123），
+	// production 必须显式注入强口令，否则拒绝启动——与 JWT_SECRET 同等要求。
 	if cfg.AdminDefaultPassword == "" {
-		cfg.AdminDefaultPassword = "admin123" // 仅本地开发；production 应显式注入
+		if cfg.AppEnv == "production" {
+			return nil, fmt.Errorf("ADMIN_DEFAULT_PASSWORD 必须在 production 环境显式配置（禁止内置默认口令 admin123）")
+		}
+		cfg.AdminDefaultPassword = "admin123" // 仅本地开发
 	}
 	return cfg, nil
+}
+
+// loadTrustedProxies 解析 PROXY_TRUSTED_CIDRS：
+//   - 未配置 → 默认信任私有网段（docker/内网 nginx 场景），仍可防御 XFF 伪造；
+//   - 配置 "none" → 不信任任何代理（ClientIP 取直连对端）；
+//   - 否则按逗号分隔的 CIDR/IP 列表。
+func loadTrustedProxies() []string {
+	v := strings.TrimSpace(os.Getenv("PROXY_TRUSTED_CIDRS"))
+	if v == "" {
+		return []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.1/32", "::1/128"}
+	}
+	if strings.EqualFold(v, "none") {
+		return nil
+	}
+	return getEnvList("PROXY_TRUSTED_CIDRS", nil)
 }
 
 func (c *Config) IsProduction() bool { return c.AppEnv == "production" }

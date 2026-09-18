@@ -11,12 +11,11 @@ import (
 	"syscall"
 	"time"
 
-
 	"github.com/induskb/backend/internal/api"
 	"github.com/induskb/backend/internal/config"
 	"github.com/induskb/backend/internal/handler"
-	agentclient "github.com/induskb/backend/internal/infra/agentclient"
 	"github.com/induskb/backend/internal/infra"
+	agentclient "github.com/induskb/backend/internal/infra/agentclient"
 	"github.com/induskb/backend/internal/repository"
 	"github.com/induskb/backend/internal/service"
 )
@@ -57,6 +56,7 @@ func main() {
 	sessionRepo := repository.NewSessionRepo(rdb)
 	statsRepo := repository.NewStatsRepo(db)
 	deviceRepo := repository.NewDeviceRepo(db)
+	costRepo := repository.NewCostRecordRepo(db)
 
 	// ---- 服务 ----
 	agent := agentclient.NewAgentClient(cfg.AgentBaseURL, cfg.InternalToken,
@@ -70,14 +70,16 @@ func main() {
 	}
 
 	diagnoseService := service.NewDiagnoseService(agent, sessionRepo, interactionRepo, auditRepo,
-		cfg.RiskKeywords, 3)
+		costRepo, cfg.RiskKeywords, 3)
 	documentService := service.NewDocumentService(documentRepo, faultRepo, agent,
 		cfg.UploadDir, cfg.MaxUploadMB, cfg.AllowedExts)
 	caseService := service.NewCaseService(documentRepo, faultRepo, agent)
 	deviceService := service.NewDeviceService(deviceRepo)
 	recordService := service.NewFaultRecordService(faultRepo)
-	statsService := service.NewStatsService(statsRepo)
+	statsService := service.NewStatsService(statsRepo,
+		repository.NewStatsCache(rdb, time.Duration(cfg.StatsCacheSec)*time.Second))
 	healthService := service.NewHealthService(agent)
+	auditService := service.NewAuditService(auditRepo)
 
 	mysqlPinger := func(ctx context.Context) error { return sqlDB.PingContext(ctx) }
 	redisPinger := func(ctx context.Context) error { return rdb.Ping(ctx).Err() }
@@ -86,8 +88,8 @@ func main() {
 		Cfg: cfg, Auth: authService, Diagnose: diagnoseService,
 		Documents: documentService, Cases: caseService,
 		Health: healthService, StatsSvc: statsService,
-		Devices: deviceService, Records: recordService,
-		Audits: auditRepo, MySQLPinger: mysqlPinger, RedisPinger: redisPinger,
+		Devices: deviceService, Records: recordService, Audits: auditService,
+		MySQLPinger: mysqlPinger, RedisPinger: redisPinger,
 	}
 
 	router := api.NewRouter(cfg, handlers, logger)

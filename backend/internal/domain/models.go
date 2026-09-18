@@ -89,15 +89,15 @@ type InteractionLog struct {
 }
 
 type KnowledgeTriplet struct {
-	ID           string
-	TenantID     string
-	Symptom      string
-	RootCause    string
-	Solution     string
-	Confidence   float64
-	SourceDocID  *string
-	Status       string
-	CreatedAt    time.Time
+	ID          string
+	TenantID    string
+	Symptom     string
+	RootCause   string
+	Solution    string
+	Confidence  float64
+	SourceDocID *string
+	Status      string
+	CreatedAt   time.Time
 }
 
 type CostRecord struct {
@@ -111,18 +111,26 @@ type CostRecord struct {
 	CreatedAt        time.Time
 }
 
+// CostSummary 租户累计用量汇总（看板/成本核算）。
+type CostSummary struct {
+	Calls            int64   `json:"calls"`
+	TokensPrompt     int64   `json:"tokens_prompt"`
+	TokensCompletion int64   `json:"tokens_completion"`
+	Cost             float64 `json:"cost"`
+}
+
 // DiagnosticSession 网关维护的诊断会话（存 Redis，TTL 24h）。
 type DiagnosticSession struct {
-	SessionID string            `json:"session_id"`
-	TenantID  string            `json:"tenant_id"`
-	UserID    string            `json:"user_id"`
-	Query     string            `json:"query"`    // 合并补充信息后的当前查询
-	History   []SessionTurn     `json:"history"`  // 追问轮次记录
-	Round     int               `json:"round"`    // 已追问轮次
-	Status    string            `json:"status"`   // running / need_clarification / need_risk_confirm / completed
-	DeviceID  string            `json:"device_id,omitempty"`
-	Language  string            `json:"language"`
-	UpdatedAt time.Time         `json:"updated_at"`
+	SessionID string        `json:"session_id"`
+	TenantID  string        `json:"tenant_id"`
+	UserID    string        `json:"user_id"`
+	Query     string        `json:"query"`   // 合并补充信息后的当前查询
+	History   []SessionTurn `json:"history"` // 追问轮次记录
+	Round     int           `json:"round"`   // 已追问轮次
+	Status    string        `json:"status"`  // running / need_clarification / need_risk_confirm / completed
+	DeviceID  string        `json:"device_id,omitempty"`
+	Language  string        `json:"language"`
+	UpdatedAt time.Time     `json:"updated_at"`
 }
 
 type SessionTurn struct {
@@ -132,10 +140,10 @@ type SessionTurn struct {
 
 // RiskPending 高风险结果暂存（确认前保存在 Redis，TTL 600s）。
 type RiskPending struct {
-	SessionID string          `json:"session_id"`
-	TenantID  string          `json:"tenant_id"`
-	UserID    string          `json:"user_id"`
-	Result    map[string]any  `json:"result"`
-	Risk      map[string]any  `json:"risk"`
-	TraceID   string          `json:"trace_id"`
+	SessionID string         `json:"session_id"`
+	TenantID  string         `json:"tenant_id"`
+	UserID    string         `json:"user_id"`
+	Result    map[string]any `json:"result"`
+	Risk      map[string]any `json:"risk"`
+	TraceID   string         `json:"trace_id"`
 }

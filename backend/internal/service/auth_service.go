@@ -10,6 +10,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/induskb/backend/internal/domain"
+	"github.com/induskb/backend/internal/repository"
 	"github.com/induskb/backend/pkg/errs"
 )
 
@@ -55,13 +56,17 @@ func (s *AuthService) Login(ctx context.Context, username, password string) (*Lo
 	}
 	user, err := s.userRepo.FindByUsername(username)
 	if err != nil {
-		// 统一返回「用户名或密码错误」，避免用户名枚举
-		return nil, errs.Unauthorized("用户名或密码错误")
+		// 仅"用户不存在"归为凭据错误；数据库/连接故障必须显式上报，
+		// 否则 MySQL 宕机会伪装成 401，掩盖真实故障（与"禁止吞错"约定一致）。
+		if repository.IsNoRows(err) {
+			return nil, errs.Unauthorized("用户名或密码错误")
+		}
+		return nil, err
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
 		return nil, errs.Unauthorized("用户名或密码错误")
 	}
-	now := time.Now()
+	now := time.Now().UTC()
 	claims := Claims{
 		UserID:   user.ID,
 		TenantID: user.TenantID,

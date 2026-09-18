@@ -42,7 +42,8 @@ func (r *SessionRepo) Save(ctx context.Context, s *domain.DiagnosticSession) err
 }
 
 func (r *SessionRepo) Get(ctx context.Context, tenantID, sessionID string) (*domain.DiagnosticSession, error) {
-	data, err := r.rdb.Get(ctx, sessionKey(tenantID, sessionID)).Bytes()
+	key := sessionKey(tenantID, sessionID)
+	data, err := r.rdb.Get(ctx, key).Bytes()
 	if err == redis.Nil {
 		return nil, errs.NotFound("会话不存在或已过期")
 	}
@@ -52,6 +53,11 @@ func (r *SessionRepo) Get(ctx context.Context, tenantID, sessionID string) (*dom
 	var s domain.DiagnosticSession
 	if err := json.Unmarshal(data, &s); err != nil {
 		return nil, errs.Internal("解析会话失败", err)
+	}
+	// 读时续期：会话按「最后活跃时间」计算 TTL。
+	// 否则 24h 前创建、期间持续追问的会话会在第 24 小时被硬性清除，丢掉上下轮次。
+	if err := r.rdb.Expire(ctx, key, sessionTTL).Err(); err != nil {
+		return nil, errs.Infra("续期会话失败", err)
 	}
 	return &s, nil
 }

@@ -34,6 +34,10 @@ func (f *fakeAgent) QuickShare(ctx context.Context, req agentclient.AgentQuickSh
 	return 2, nil
 }
 
+func (f *fakeAgent) RecordCaseView(ctx context.Context, req agentclient.AgentCaseViewRequest) (*agentclient.AgentCaseViewData, error) {
+	return &agentclient.AgentCaseViewData{Views: 1}, nil
+}
+
 func (f *fakeAgent) Health(ctx context.Context) error { return nil }
 
 type fakeSessions struct {
@@ -86,12 +90,80 @@ func (f *fakeAudits) List(tenantID string, limit, offset int) ([]*domain.HighRis
 	return f.items, nil
 }
 
+func (f *fakeAudits) Count(tenantID string) (int, error) { return len(f.items), nil }
+
+// fakeCosts LLM 用量记录桩：用于断言用量确实被落库。
+type fakeCosts struct{ items []*domain.CostRecord }
+
+func (f *fakeCosts) Insert(c *domain.CostRecord) error { f.items = append(f.items, c); return nil }
+
+func (f *fakeCosts) SumByTenant(tenantID string) (*domain.CostSummary, error) {
+	return &domain.CostSummary{Calls: int64(len(f.items))}, nil
+}
+
+// 回归：风险命中词必须排序输出。
+// 修复前直接遍历 map，同一份结果每次生成的 keywords 顺序与 description 文案都不同，
+// 导致审计记录不可复现、前端展示抖动。
+func TestScanRiskKeywordsIsDeterministic(t *testing.T) {
+	result := map[string]any{
+		"summary": "建议先短接端子后带电操作，必要时旁路保护",
+		"steps":   []any{"带电操作前确认", "短接测试"},
+	}
+	keywords := []string{"短接", "旁路", "带电操作", "拆卸安全装置", "屏蔽报警"}
+
+	first := scanRiskKeywords(result, keywords)
+	if first["is_high_risk"] != true {
+		t.Fatalf("应命中高风险，得到 %v", first)
+	}
+	want := []string{"带电操作", "旁路", "短接"} // sort.Strings 按码点升序的稳定顺序
+	got, _ := first["keywords"].([]string)
+	if len(got) != len(want) {
+		t.Fatalf("命中词数量不符：%v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("命中词应稳定排序，得到 %v", got)
+		}
+	}
+
+	for i := 0; i < 20; i++ {
+		again := scanRiskKeywords(result, keywords)
+		againList, _ := again["keywords"].([]string)
+		for j := range got {
+			if againList[j] != got[j] {
+				t.Fatalf("第 %d 次调用顺序漂移：%v", i, againList)
+			}
+		}
+		if again["description"] != first["description"] {
+			t.Fatalf("description 应可复现：%v vs %v", again["description"], first["description"])
+		}
+	}
+}
+
+// 未命中时应返回稳定结构（而非 nil），前端与 Go 网关都依赖固定形状。
+func TestScanRiskKeywordsNoHitShape(t *testing.T) {
+	out := scanRiskKeywords(map[string]any{"summary": "常规保养"}, []string{"短接"})
+	if out["is_high_risk"] != false || out["risk_level"] != "none" {
+		t.Fatalf("未命中结构不正确: %v", out)
+	}
+	if _, ok := out["keywords"].([]string); !ok {
+		t.Fatalf("keywords 应为 []string: %T", out["keywords"])
+	}
+}
+
 func newTestDiagnoseService(agent agentclient.AgentClient) (*DiagnoseService, *fakeSessions, *fakeAudits) {
 	sessions := newFakeSessions()
 	audits := &fakeAudits{}
-	svc := NewDiagnoseService(agent, sessions, &fakeInteractions{}, audits,
+	svc := NewDiagnoseService(agent, sessions, &fakeInteractions{}, audits, &fakeCosts{},
 		[]string{"短接", "带电操作"}, 3)
 	return svc, sessions, audits
+}
+
+// newTestDiagnoseServiceWithCosts 额外返回用量记录桩，用于断言 cost_records 落库。
+func newTestDiagnoseServiceWithCosts(agent agentclient.AgentClient) (*DiagnoseService, *fakeCosts) {
+	svc := NewDiagnoseService(agent, newFakeSessions(), &fakeInteractions{}, &fakeAudits{},
+		&fakeCosts{}, []string{"短接", "带电操作"}, 3)
+	return svc, svc.costs.(*fakeCosts)
 }
 
 // ---------------------------------------------------------------------------
@@ -106,6 +178,57 @@ func TestScanRiskKeywords(t *testing.T) {
 	clean := scanRiskKeywords(map[string]any{"summary": "正常更换滤网"}, []string{"短接"})
 	if clean["is_high_risk"] != false {
 		t.Fatalf("不应误报，得到 %v", clean)
+	}
+}
+
+// 回归：cost_records 此前无任何写入路径。
+// 现在 agent 采集的 LLM 用量必须被网关落库（agent 不直连业务库）。
+func TestStartRecordsLLMUsage(t *testing.T) {
+	agent := &fakeAgent{data: &agentclient.AgentDiagnoseData{
+		Status: "completed",
+		Result: map[string]any{"summary": "结论"},
+		Usage: agentclient.AgentUsage{
+			Model: "deepseek/deepseek-chat", Calls: 4,
+			TokensPrompt: 3200, TokensCompletion: 640, Cost: 0.0123,
+		},
+	}}
+	svc, costs := newTestDiagnoseServiceWithCosts(agent)
+
+	if _, err := svc.Start(context.Background(), DiagnoseInput{
+		Query: "AH-850 压力不稳", TenantID: "t1", UserID: "u1", TraceID: "tr-usage",
+	}); err != nil {
+		t.Fatalf("Start 失败: %v", err)
+	}
+
+	if len(costs.items) != 1 {
+		t.Fatalf("应写入 1 条用量记录，得到 %d", len(costs.items))
+	}
+	rec := costs.items[0]
+	if rec.TenantID != "t1" || rec.TraceID != "tr-usage" {
+		t.Fatalf("用量记录应归属正确租户与 trace: %+v", rec)
+	}
+	if rec.ModelName != "deepseek/deepseek-chat" || rec.TokensPrompt != 3200 ||
+		rec.TokensCompletion != 640 || rec.Cost != 0.0123 {
+		t.Fatalf("用量字段不正确: %+v", rec)
+	}
+}
+
+// 未产生 LLM 调用（如提前失败）时不应写入空用量记录。
+func TestStartSkipsUsageWhenNoLLMCalls(t *testing.T) {
+	agent := &fakeAgent{data: &agentclient.AgentDiagnoseData{
+		Status: "completed",
+		Result: map[string]any{"summary": "结论"},
+		Usage:  agentclient.AgentUsage{Calls: 0},
+	}}
+	svc, costs := newTestDiagnoseServiceWithCosts(agent)
+
+	if _, err := svc.Start(context.Background(), DiagnoseInput{
+		Query: "q", TenantID: "t1", UserID: "u1",
+	}); err != nil {
+		t.Fatalf("Start 失败: %v", err)
+	}
+	if len(costs.items) != 0 {
+		t.Fatalf("无 LLM 调用时不应写用量记录，得到 %d 条", len(costs.items))
 	}
 }
 

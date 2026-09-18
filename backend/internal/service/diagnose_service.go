@@ -6,6 +6,8 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"log"
+	"sort"
 	"strings"
 
 	"github.com/google/uuid"
@@ -20,15 +22,16 @@ type DiagnoseService struct {
 	sessions     SessionRepoInterface
 	interactions InteractionLogRepoInterface
 	audits       AuditRepoInterface
+	costs        CostRepoInterface
 	keywords     []string
 	maxRounds    int
 }
 
 func NewDiagnoseService(agent agentclient.AgentClient, sessions SessionRepoInterface,
 	interactions InteractionLogRepoInterface, audits AuditRepoInterface,
-	keywords []string, maxRounds int) *DiagnoseService {
+	costs CostRepoInterface, keywords []string, maxRounds int) *DiagnoseService {
 	return &DiagnoseService{agent: agent, sessions: sessions, interactions: interactions,
-		audits: audits, keywords: keywords, maxRounds: maxRounds}
+		audits: audits, costs: costs, keywords: keywords, maxRounds: maxRounds}
 }
 
 type DiagnoseInput struct {
@@ -71,15 +74,15 @@ func (s *DiagnoseService) Start(ctx context.Context, in DiagnoseInput) (*Diagnos
 	}
 
 	data, err := s.agent.Diagnose(agentclient.WithTraceID(ctx, in.TraceID), agentclient.AgentDiagnoseRequest{
-		Query:              in.Query,
-		Language:           in.Language,
-		DeviceID:           in.DeviceID,
-		TenantID:           in.TenantID,
-		UserID:             in.UserID,
-		SessionID:          sessionID,
-		TraceID:            in.TraceID,
-		Mode:               "agent",
-		ClarificationRound: session.Round,
+		Query:                  in.Query,
+		Language:               in.Language,
+		DeviceID:               in.DeviceID,
+		TenantID:               in.TenantID,
+		UserID:                 in.UserID,
+		SessionID:              sessionID,
+		TraceID:                in.TraceID,
+		Mode:                   "agent",
+		ClarificationRound:     session.Round,
 		MaxClarificationRounds: s.maxRounds,
 	})
 	if err != nil {
@@ -116,15 +119,15 @@ func (s *DiagnoseService) Continue(ctx context.Context, tenantID, userID, sessio
 	}
 
 	data, err := s.agent.Diagnose(agentclient.WithTraceID(ctx, traceID), agentclient.AgentDiagnoseRequest{
-		Query:              session.Query,
-		Language:           session.Language,
-		DeviceID:           session.DeviceID,
-		TenantID:           tenantID,
-		UserID:             userID,
-		SessionID:          sessionID,
-		TraceID:            traceID,
-		Mode:               "agent",
-		ClarificationRound: session.Round,
+		Query:                  session.Query,
+		Language:               session.Language,
+		DeviceID:               session.DeviceID,
+		TenantID:               tenantID,
+		UserID:                 userID,
+		SessionID:              sessionID,
+		TraceID:                traceID,
+		Mode:                   "agent",
+		ClarificationRound:     session.Round,
 		MaxClarificationRounds: s.maxRounds,
 	})
 	if err != nil {
@@ -133,9 +136,13 @@ func (s *DiagnoseService) Continue(ctx context.Context, tenantID, userID, sessio
 	return s.handleAgentResult(ctx, session, data, traceID)
 }
 
-// handleAgentResult 统一处理 agent 返回：会话状态落库、网关级风险强制拦截、交互日志。
+// handleAgentResult 统一处理 agent 返回：会话状态落库、网关级风险强制拦截、交互日志、用量记录。
 func (s *DiagnoseService) handleAgentResult(ctx context.Context, session *domain.DiagnosticSession,
 	data *agentclient.AgentDiagnoseData, traceID string) (*DiagnoseOutput, error) {
+
+	// 用量记录：无论诊断最终是否 completed（含追问、风险暂存、error 路径）都落库，
+	// 因为 token 已经在 agent 侧真实消耗。失败只记日志，不阻断诊断主流程。
+	s.recordUsage(session, data, traceID)
 
 	result := data.Result
 	if result == nil {
@@ -182,6 +189,26 @@ func (s *DiagnoseService) handleAgentResult(ctx context.Context, session *domain
 		}
 		s.logInteraction(ctx, session, result, traceID)
 		return &DiagnoseOutput{SessionID: session.SessionID, Status: "completed", Result: result}, nil
+	}
+}
+
+// recordUsage 把 agent 侧采集的 LLM 用量写入 cost_records（只追加）。
+// ARCHITECTURE §2 规定 agent 不直连业务库，因此用量由 agent 采集、随响应返回、在此落库。
+func (s *DiagnoseService) recordUsage(session *domain.DiagnosticSession,
+	data *agentclient.AgentDiagnoseData, traceID string) {
+	if s.costs == nil || data == nil || data.Usage.Calls <= 0 {
+		return
+	}
+	if err := s.costs.Insert(&domain.CostRecord{
+		ID:               uuid.NewString(),
+		TenantID:         session.TenantID,
+		TraceID:          traceID,
+		ModelName:        data.Usage.Model,
+		TokensPrompt:     data.Usage.TokensPrompt,
+		TokensCompletion: data.Usage.TokensCompletion,
+		Cost:             data.Usage.Cost,
+	}); err != nil {
+		log.Printf("写入 LLM 用量记录失败 session=%s: %v", session.SessionID, err)
 	}
 }
 
@@ -240,6 +267,8 @@ func (s *DiagnoseService) GetSession(ctx context.Context, tenantID, sessionID st
 }
 
 // scanRiskKeywords 对最终结果做关键词子串扫描（与 agent/services/safety 同语义）。
+// 命中词需排序后再拼接：map 迭代顺序随机，否则同一结果生成的 risk.description
+// 在每次调用间都会变化，审计记录与前端展示不可复现。
 func scanRiskKeywords(result map[string]any, keywords []string) map[string]any {
 	raw, _ := json.Marshal(result)
 	text := string(raw)
@@ -256,6 +285,7 @@ func scanRiskKeywords(result map[string]any, keywords []string) map[string]any {
 	for kw := range hits {
 		list = append(list, kw)
 	}
+	sort.Strings(list)
 	return map[string]any{
 		"is_high_risk": true,
 		"keywords":     list,
