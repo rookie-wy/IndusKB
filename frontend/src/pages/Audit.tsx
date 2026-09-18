@@ -1,29 +1,12 @@
-import { useCallback, useEffect, useState } from 'react'
 import { Button, Card, Table, Typography } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import dayjs from 'dayjs'
-import { http, unwrap } from '@/api/client'
+import { usePagedList } from '@/api/usePagedList'
 import type { AuditItem } from '@/api/types'
 
 export default function Audit() {
-  const [items, setItems] = useState<AuditItem[]>([])
-  const [loading, setLoading] = useState(false)
-
-  const load = useCallback(async () => {
-    setLoading(true)
-    try {
-      const data = await unwrap<{ items: AuditItem[] }>(http.get('/high-risk/audit'))
-      setItems(data.items ?? [])
-    } catch {
-      // 拦截器已提示
-    } finally {
-      setLoading(false)
-    }
-  }, [])
-
-  useEffect(() => {
-    void load()
-  }, [load])
+  const { items, total, page, pageSize, loading, reload, onPageChange } =
+    usePagedList<AuditItem>('/high-risk/audit')
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -34,7 +17,7 @@ export default function Audit() {
         size="small"
         title="确认记录（只追加，支持导出对接第三方审计）"
         extra={
-          <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
+          <Button icon={<ReloadOutlined />} onClick={reload} loading={loading}>
             刷新
           </Button>
         }
@@ -44,7 +27,14 @@ export default function Audit() {
           size="small"
           loading={loading}
           dataSource={items}
-          pagination={{ pageSize: 10 }}
+          pagination={{
+            current: page,
+            pageSize,
+            total,
+            showSizeChanger: true,
+            showTotal: (t) => `共 ${t} 条`,
+            onChange: onPageChange,
+          }}
           expandable={{
             expandedRowRender: (record) => (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>

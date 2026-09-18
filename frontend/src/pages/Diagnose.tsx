@@ -1,10 +1,11 @@
-import { useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
   Button,
   Card,
   Input,
   Modal,
+  Select,
   Space,
   Spin,
   Tag,
@@ -13,7 +14,7 @@ import {
 } from 'antd'
 import { SendOutlined } from '@ant-design/icons'
 import { http, unwrap } from '@/api/client'
-import type { DiagnoseResult, DiagnosisReport } from '@/api/types'
+import type { Device, DiagnoseResult, DiagnosisReport, PageResult } from '@/api/types'
 import ReportView from '@/components/ReportView'
 
 type Turn =
@@ -22,15 +23,103 @@ type Turn =
   | { role: 'clarify'; question: string; sessionId: string }
   | { role: 'risk'; sessionId: string; keywords: string[]; warning: string }
 
+/** 诊断会话网关侧状态（GET /sessions/:id）。 */
+interface SessionState {
+  session_id: string
+  status: string
+  round: number
+  query: string
+  device_id?: string
+}
+
+interface PersistedState {
+  turns: Turn[]
+  /** 待续问/待确认的会话 ID；为空表示当前无进行中的会话。 */
+  activeSessionId: string | null
+  activeKind: 'clarify' | 'risk' | null
+}
+
+const STORAGE_KEY = 'induskb_diagnose_state'
+
+function loadPersisted(): PersistedState {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (!raw) return { turns: [], activeSessionId: null, activeKind: null }
+    const parsed = JSON.parse(raw) as PersistedState
+    if (!Array.isArray(parsed.turns)) return { turns: [], activeSessionId: null, activeKind: null }
+    return {
+      turns: parsed.turns,
+      activeSessionId: parsed.activeSessionId ?? null,
+      activeKind: parsed.activeKind ?? null,
+    }
+  } catch {
+    return { turns: [], activeSessionId: null, activeKind: null }
+  }
+}
+
 export default function Diagnose() {
-  const [turns, setTurns] = useState<Turn[]>([])
+  const initial = useMemo(loadPersisted, [])
+  const [turns, setTurns] = useState<Turn[]>(initial.turns)
   const [input, setInput] = useState('')
   const [answer, setAnswer] = useState('')
-  const [pendingSession, setPendingSession] = useState<string | null>(null)
-  const [riskSession, setRiskSession] = useState<Turn & { role: 'risk' } | null>(null)
+  const [pendingSession, setPendingSession] = useState<string | null>(
+    initial.activeKind === 'clarify' ? initial.activeSessionId : null,
+  )
+  const [riskSession, setRiskSession] = useState<(Turn & { role: 'risk' }) | null>(null)
   const [confirmComment, setConfirmComment] = useState('')
   const [loading, setLoading] = useState(false)
+  const [devices, setDevices] = useState<Device[]>([])
+  const [deviceId, setDeviceId] = useState<string | undefined>(undefined)
   const listRef = useRef<HTMLDivElement>(null)
+
+  // 会话持久化：刷新页面后可恢复对话，不会丢失上下文
+  useEffect(() => {
+    const activeKind = pendingSession ? 'clarify' : riskSession ? 'risk' : null
+    const activeSessionId = pendingSession ?? riskSession?.sessionId ?? null
+    try {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({ turns, activeSessionId, activeKind } satisfies PersistedState),
+      )
+    } catch {
+      // 存储不可用（隐私模式/超额）时不影响诊断主流程
+    }
+  }, [turns, pendingSession, riskSession])
+
+  // 加载设备台账供诊断关联（F2：诊断可指定设备）
+  useEffect(() => {
+    unwrap<PageResult<Device>>(http.get('/devices', { params: { limit: 100, offset: 0 } }))
+      .then((data) => setDevices(data.items ?? []))
+      .catch(() => undefined)
+  }, [])
+
+  // 恢复：向网关校验会话是否仍然有效（Redis TTL 24h），失效则清理本地残留
+  useEffect(() => {
+    const sessionId = initial.activeSessionId
+    if (!sessionId || !initial.activeKind) return
+    unwrap<SessionState>(http.get(`/sessions/${sessionId}`))
+      .then((session) => {
+        if (session.status === 'need_risk_confirm') {
+          const lastRisk = [...initial.turns].reverse().find((t) => t.role === 'risk')
+          if (lastRisk?.role === 'risk') setRiskSession(lastRisk)
+        } else if (session.status !== 'need_clarification') {
+          // 会话已结束（completed/error），无需继续追问
+          setPendingSession(null)
+        }
+      })
+      .catch(() => {
+        message.info('上次的诊断会话已过期，已开始新的对话')
+        setPendingSession(null)
+        setRiskSession(null)
+        setTurns([])
+      })
+    // 仅在首次挂载时校验
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const scrollToBottom = useCallback(() => {
+    setTimeout(() => listRef.current?.scrollTo({ top: 1e9, behavior: 'smooth' }), 60)
+  }, [])
 
   const applyDiagnoseResult = (data: DiagnoseResult) => {
     if (data.status === 'completed') {
@@ -58,7 +147,7 @@ export default function Diagnose() {
     } else {
       message.error('诊断失败，请稍后重试')
     }
-    setTimeout(() => listRef.current?.scrollTo({ top: 1e9, behavior: 'smooth' }), 60)
+    scrollToBottom()
   }
 
   const startDiagnose = async (query: string) => {
@@ -67,10 +156,12 @@ export default function Diagnose() {
     setInput('')
     setLoading(true)
     try {
-      const data = await unwrap<DiagnoseResult>(http.post('/diagnose/agent', { query }))
+      const data = await unwrap<DiagnoseResult>(
+        http.post('/diagnose/agent', { query, device_id: deviceId ?? '' }),
+      )
       applyDiagnoseResult(data)
     } catch {
-      // 拦截器已提示
+      // 错误提示由 axios 拦截器统一处理
     } finally {
       setLoading(false)
     }
@@ -89,7 +180,7 @@ export default function Diagnose() {
       }))
       applyDiagnoseResult(data)
     } catch {
-      // 拦截器已提示
+      // 错误提示由 axios 拦截器统一处理
     } finally {
       setLoading(false)
     }
@@ -114,17 +205,56 @@ export default function Diagnose() {
         ])
       }
     } catch {
-      // 拦截器已提示
+      // 错误提示由 axios 拦截器统一处理
     } finally {
       setLoading(false)
     }
   }
 
+  const resetConversation = () => {
+    setTurns([])
+    setPendingSession(null)
+    setRiskSession(null)
+    setAnswer('')
+    setConfirmComment('')
+    try {
+      localStorage.removeItem(STORAGE_KEY)
+    } catch {
+      // 忽略
+    }
+  }
+
+  const deviceOptions = [
+    { value: '', label: '不关联设备' },
+    ...devices.map((d) => ({
+      value: d.id,
+      label: `${d.model}${d.serial_number ? ` · ${d.serial_number}` : ''}${d.location ? ` · ${d.location}` : ''}`,
+    })),
+  ]
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: 'calc(100vh - 140px)' }}>
-      <Typography.Title level={4} style={{ marginTop: 0 }}>
-        智能诊断
-      </Typography.Title>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <Typography.Title level={4} style={{ marginTop: 0, marginBottom: 12 }}>
+          智能诊断
+        </Typography.Title>
+        <Space>
+          <Select
+            style={{ width: 260 }}
+            size="small"
+            value={deviceId ?? ''}
+            options={deviceOptions}
+            onChange={(v) => setDeviceId(v || undefined)}
+            placeholder="关联设备（可选）"
+            showSearch
+            optionFilterProp="label"
+            disabled={Boolean(pendingSession) || loading}
+          />
+          <Button size="small" onClick={resetConversation} disabled={loading || turns.length === 0}>
+            新对话
+          </Button>
+        </Space>
+      </div>
       <div
         ref={listRef}
         style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 12, paddingRight: 4 }}
@@ -133,7 +263,7 @@ export default function Diagnose() {
           <Card size="small" style={{ background: '#fafafa' }}>
             <Typography.Text type="secondary">
               描述故障现象开始诊断，例如：「注塑机 AH-850 射出单元压力不稳」。系统将自动检索知识库，
-              置信度不足时会主动追问，诊断建议包含高风险操作时强制二次确认。
+              置信度不足时会主动追问，诊断建议包含高风险操作时强制二次确认。对话与追问轮次会保留，刷新页面不丢失。
             </Typography.Text>
           </Card>
         )}
@@ -150,7 +280,7 @@ export default function Diagnose() {
           if (turn.role === 'assistant') {
             return (
               <div key={i} style={{ alignSelf: 'flex-start', maxWidth: '85%', width: '100%' }}>
-                <Card size="small" title="诊断报告" extra={<Tag>{turn.traceId.slice(0, 8)}</Tag>}>
+                <Card size="small" title="诊断报告" extra={<Tag>{(turn.traceId ?? '').slice(0, 8)}</Tag>}>
                   <ReportView report={turn.report} />
                 </Card>
               </div>
@@ -159,12 +289,7 @@ export default function Diagnose() {
           if (turn.role === 'clarify') {
             return (
               <div key={i} style={{ alignSelf: 'flex-start', maxWidth: '85%' }}>
-                <Alert
-                  type="info"
-                  showIcon
-                  message="需要补充信息"
-                  description={turn.question}
-                />
+                <Alert type="info" showIcon message="需要补充信息" description={turn.question} />
               </div>
             )
           }
@@ -192,8 +317,9 @@ export default function Diagnose() {
           )
         })}
         {loading && (
-          <div style={{ alignSelf: 'center' }}>
-            <Spin tip="正在检索知识库并推理..." />
+          <div style={{ alignSelf: 'center', display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Spin />
+            <Typography.Text type="secondary">正在检索知识库并推理...</Typography.Text>
           </div>
         )}
       </div>

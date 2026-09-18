@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
+  Alert,
   Button,
   Card,
+  Descriptions,
+  Drawer,
   Form,
   Input,
   Modal,
@@ -14,35 +17,51 @@ import {
 import { PlusOutlined, ReloadOutlined } from '@ant-design/icons'
 import dayjs from 'dayjs'
 import { http, unwrap } from '@/api/client'
-import type { DocumentItem, FaultRecord } from '@/api/types'
+import { usePagedList } from '@/api/usePagedList'
+import type { CaseDetail, DocumentItem, FaultRecord, PageResult } from '@/api/types'
 
 export default function Cases() {
-  const [items, setItems] = useState<DocumentItem[]>([])
   const [records, setRecords] = useState<FaultRecord[]>([])
-  const [loading, setLoading] = useState(false)
   const [modalOpen, setModalOpen] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const [detail, setDetail] = useState<CaseDetail | null>(null)
+  const [detailLoading, setDetailLoading] = useState(false)
   const [form] = Form.useForm()
+  const { items, total, page, pageSize, loading, reload, onPageChange } =
+    usePagedList<DocumentItem>('/cases')
 
-  const load = useCallback(async () => {
-    setLoading(true)
+  // 维修记录用于下拉选择，取一页足够量（后端上限 100）
+  const loadRecords = useCallback(async () => {
     try {
-      const [cases, faultRecords] = await Promise.all([
-        unwrap<{ items: DocumentItem[] }>(http.get('/cases')),
-        unwrap<{ items: FaultRecord[] }>(http.get('/fault-records')),
-      ])
-      setItems(cases.items ?? [])
-      setRecords(faultRecords.items ?? [])
+      const data = await unwrap<PageResult<FaultRecord>>(
+        http.get('/fault-records', { params: { limit: 100, offset: 0 } }),
+      )
+      setRecords(data.items ?? [])
     } catch {
-      // 拦截器已提示
-    } finally {
-      setLoading(false)
+      // 错误提示由 axios 拦截器统一处理
     }
   }, [])
 
   useEffect(() => {
-    void load()
-  }, [load])
+    void loadRecords()
+  }, [loadRecords])
+
+  // 打开案例详情：临时案例会被计入浏览（24h 内达 5 次进入审核流程，A13）。
+  const openDetail = async (row: DocumentItem) => {
+    setDetail(row)
+    setDetailLoading(true)
+    try {
+      const data = await unwrap<CaseDetail>(http.get(`/cases/${row.id}`))
+      setDetail(data)
+      if (data.notify_review) {
+        message.info('该临时案例浏览量已达阈值，已通知知识工程师审核')
+      }
+    } catch {
+      // 错误提示由 axios 拦截器统一处理
+    } finally {
+      setDetailLoading(false)
+    }
+  }
 
   const submit = async () => {
     const values = await form.validateFields()
@@ -55,9 +74,10 @@ export default function Cases() {
       message.success('案例已发布（临时案例带「待审核」水印，24h 内被查看 5 次将自动进入审核）')
       setModalOpen(false)
       form.resetFields()
-      void load()
+      reload()
+      void loadRecords()
     } catch {
-      // 拦截器已提示
+      // 错误提示由 axios 拦截器统一处理
     } finally {
       setSubmitting(false)
     }
@@ -82,7 +102,7 @@ export default function Cases() {
             >
               快速分享案例
             </Button>
-            <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
+            <Button icon={<ReloadOutlined />} onClick={reload} loading={loading}>
               刷新
             </Button>
           </>
@@ -93,7 +113,14 @@ export default function Cases() {
           size="small"
           loading={loading}
           dataSource={items}
-          pagination={{ pageSize: 10 }}
+          pagination={{
+            current: page,
+            pageSize,
+            total,
+            showSizeChanger: true,
+            showTotal: (t) => `共 ${t} 条`,
+            onChange: onPageChange,
+          }}
           columns={[
             {
               title: '标题',
@@ -111,6 +138,15 @@ export default function Cases() {
               dataIndex: 'created_at',
               width: 180,
               render: (v: string) => dayjs(v).format('YYYY-MM-DD HH:mm'),
+            },
+            {
+              title: '操作',
+              width: 90,
+              render: (_, row) => (
+                <Button type="link" size="small" onClick={() => void openDetail(row)}>
+                  详情
+                </Button>
+              ),
             },
           ]}
         />
@@ -133,7 +169,8 @@ export default function Cases() {
               optionFilterProp="label"
               options={records.map((r) => ({
                 value: r.id,
-                label: `${r.fault_code || '无代码'} · ${r.symptoms.slice(0, 30)}${r.is_quick_shared ? '（已分享）' : ''}`,
+                // symptoms 在库中为 NOT NULL，但仍做空值兜底，避免脏数据导致渲染崩溃
+                label: `${r.fault_code || '无代码'} · ${(r.symptoms ?? '').slice(0, 30)}${r.is_quick_shared ? '（已分享）' : ''}`,
               }))}
             />
           </Form.Item>
@@ -149,6 +186,48 @@ export default function Cases() {
           </Form.Item>
         </Form>
       </Modal>
+
+      <Drawer
+        title="案例详情"
+        width={480}
+        open={Boolean(detail)}
+        onClose={() => setDetail(null)}
+        loading={detailLoading}
+      >
+        {detail && (
+          <>
+            {detail.doc_type === 'tmp_case' && (
+              <Alert
+                type="warning"
+                showIcon
+                style={{ marginBottom: 16 }}
+                message="临时案例（待审核）"
+                description={
+                  detail.notify_review
+                    ? `已浏览 ${detail.views ?? 0} 次，达到审核阈值，已通知知识工程师复核转正。`
+                    : `24h 内被查看 5 次将自动进入审核流程；当前浏览 ${detail.views ?? 0} 次。`
+                }
+              />
+            )}
+            <Descriptions column={1} size="small" bordered>
+              <Descriptions.Item label="标题">{detail.title}</Descriptions.Item>
+              <Descriptions.Item label="案例 ID">
+                <Typography.Text code copyable>
+                  {detail.id}
+                </Typography.Text>
+              </Descriptions.Item>
+              <Descriptions.Item label="类型">
+                <Tag>{detail.doc_type}</Tag>
+              </Descriptions.Item>
+              <Descriptions.Item label="知识块数">{detail.chunks_count}</Descriptions.Item>
+              <Descriptions.Item label="版本">{detail.version}</Descriptions.Item>
+              <Descriptions.Item label="发布时间">
+                {dayjs(detail.created_at).format('YYYY-MM-DD HH:mm:ss')}
+              </Descriptions.Item>
+            </Descriptions>
+          </>
+        )}
+      </Drawer>
     </div>
   )
 }

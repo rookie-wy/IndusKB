@@ -1,20 +1,23 @@
 import { useState } from 'react'
 import { Button, Card, Form, Input, Typography, message } from 'antd'
 import { useNavigate } from 'react-router-dom'
-import { http, setSession, unwrap } from '@/api/client'
+import { http, unwrap } from '@/api/client'
+import { useAuth } from '@/auth/AuthContext'
 import type { LoginResult } from '@/api/types'
 
 export default function Login() {
   const [loading, setLoading] = useState(false)
   const navigate = useNavigate()
+  const { login } = useAuth()
 
   const onFinish = async (values: { username: string; password: string }) => {
     setLoading(true)
     try {
       const data = await unwrap<LoginResult>(http.post('/auth/login', values))
-      setSession(data.token, data.user)
+      // 必须走 AuthContext：仅写 localStorage 不会触发重渲染，会被 RequireAuth 弹回登录页
+      login(data.token, data.user)
       message.success(`欢迎，${data.user.username}`)
-      navigate('/dashboard')
+      navigate('/dashboard', { replace: true })
     } catch {
       // 错误提示由 axios 拦截器统一处理
     } finally {

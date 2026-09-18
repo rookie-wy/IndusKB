@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useState } from 'react'
 import {
   Button,
   Card,
+  Descriptions,
+  Drawer,
+  Space,
   Table,
   Tag,
   Typography,
@@ -12,6 +15,7 @@ import {
 import { InboxOutlined, ReloadOutlined } from '@ant-design/icons'
 import dayjs from 'dayjs'
 import { http, unwrap } from '@/api/client'
+import { usePagedList } from '@/api/usePagedList'
 import type { DocumentItem } from '@/api/types'
 
 const statusTag = (s: string) => {
@@ -28,25 +32,25 @@ const statusTag = (s: string) => {
 }
 
 export default function Documents() {
-  const [items, setItems] = useState<DocumentItem[]>([])
-  const [loading, setLoading] = useState(false)
   const [uploading, setUploading] = useState(false)
+  const [detail, setDetail] = useState<DocumentItem | null>(null)
+  const [detailLoading, setDetailLoading] = useState(false)
+  const { items, total, page, pageSize, loading, reload, onPageChange } =
+    usePagedList<DocumentItem>('/documents')
 
-  const load = useCallback(async () => {
-    setLoading(true)
+  // F3 要求「上传/列表/详情/状态」，详情走 GET /documents/:id 读取台账权威数据
+  const openDetail = async (row: DocumentItem) => {
+    setDetail(row) // 先用列表数据占位，避免抽屉空白
+    setDetailLoading(true)
     try {
-      const data = await unwrap<{ items: DocumentItem[] }>(http.get('/documents'))
-      setItems(data.items ?? [])
+      const data = await unwrap<DocumentItem>(http.get(`/documents/${row.id}`))
+      setDetail(data)
     } catch {
-      // 拦截器已提示
+      // 错误提示由 axios 拦截器统一处理
     } finally {
-      setLoading(false)
+      setDetailLoading(false)
     }
-  }, [])
-
-  useEffect(() => {
-    void load()
-  }, [load])
+  }
 
   const customUpload = async (file: UploadFile) => {
     setUploading(true)
@@ -61,9 +65,9 @@ export default function Documents() {
       } else {
         message.success(`上传成功，已向量化 ${data.chunks_count} 个知识块`)
       }
-      void load()
+      reload()
     } catch {
-      // 拦截器已提示
+      // 错误提示由 axios 拦截器统一处理
     } finally {
       setUploading(false)
     }
@@ -97,7 +101,7 @@ export default function Documents() {
         size="small"
         title="文档列表"
         extra={
-          <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
+          <Button icon={<ReloadOutlined />} onClick={reload} loading={loading}>
             刷新
           </Button>
         }
@@ -107,7 +111,14 @@ export default function Documents() {
           size="small"
           loading={loading}
           dataSource={items}
-          pagination={{ pageSize: 10 }}
+          pagination={{
+            current: page,
+            pageSize,
+            total,
+            showSizeChanger: true,
+            showTotal: (t) => `共 ${t} 条`,
+            onChange: onPageChange,
+          }}
           columns={[
             { title: '标题', dataIndex: 'title' },
             { title: '类型', dataIndex: 'doc_type', width: 100, render: (t) => <Tag>{t}</Tag> },
@@ -119,9 +130,56 @@ export default function Documents() {
               width: 180,
               render: (v: string) => dayjs(v).format('YYYY-MM-DD HH:mm'),
             },
+            {
+              title: '操作',
+              width: 90,
+              render: (_, row) => (
+                <Button type="link" size="small" onClick={() => void openDetail(row)}>
+                  详情
+                </Button>
+              ),
+            },
           ]}
         />
       </Card>
+
+      <Drawer
+        title="文档详情"
+        width={480}
+        open={Boolean(detail)}
+        onClose={() => setDetail(null)}
+        loading={detailLoading}
+      >
+        {detail && (
+          <Descriptions column={1} size="small" bordered>
+            <Descriptions.Item label="标题">{detail.title}</Descriptions.Item>
+            <Descriptions.Item label="文档 ID">
+              <Typography.Text code copyable>
+                {detail.id}
+              </Typography.Text>
+            </Descriptions.Item>
+            <Descriptions.Item label="类型">
+              <Tag>{detail.doc_type}</Tag>
+            </Descriptions.Item>
+            <Descriptions.Item label="状态">{statusTag(detail.status)}</Descriptions.Item>
+            <Descriptions.Item label="知识块数">{detail.chunks_count}</Descriptions.Item>
+            <Descriptions.Item label="版本">{detail.version}</Descriptions.Item>
+            <Descriptions.Item label="上传时间">
+              {dayjs(detail.created_at).format('YYYY-MM-DD HH:mm:ss')}
+            </Descriptions.Item>
+            {detail.status === 'failed' && (
+              <Descriptions.Item label="提示">
+                <Space direction="vertical" size={0}>
+                  <Typography.Text type="danger">解析或向量化失败</Typography.Text>
+                  <Typography.Text type="secondary">
+                    同一文件可直接重新上传，系统会复用该记录重新解析。
+                  </Typography.Text>
+                </Space>
+              </Descriptions.Item>
+            )}
+          </Descriptions>
+        )}
+      </Drawer>
     </div>
   )
 }

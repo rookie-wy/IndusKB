@@ -7,6 +7,14 @@ const BASE_URL: string = import.meta.env.VITE_API_BASE ?? '/api/v1'
 const TOKEN_KEY = 'induskb_token'
 const USER_KEY = 'induskb_user'
 
+/** 会话失效广播：AuthContext 订阅后同步清理内存状态（仅清 localStorage 不会触发重渲染）。 */
+export const SESSION_EXPIRED_EVENT = 'induskb:session-expired'
+export const SESSION_CHANGED_EVENT = 'induskb:session-changed'
+
+function emit(event: string): void {
+  window.dispatchEvent(new Event(event))
+}
+
 export function getToken(): string {
   return localStorage.getItem(TOKEN_KEY) ?? ''
 }
@@ -14,18 +22,20 @@ export function getToken(): string {
 export function setSession(token: string, user: unknown): void {
   localStorage.setItem(TOKEN_KEY, token)
   localStorage.setItem(USER_KEY, JSON.stringify(user))
+  emit(SESSION_CHANGED_EVENT)
 }
 
 export function clearSession(): void {
   localStorage.removeItem(TOKEN_KEY)
   localStorage.removeItem(USER_KEY)
+  emit(SESSION_CHANGED_EVENT)
 }
 
-export function currentUser(): { username: string; role: string } | null {
+export function currentUser<T = { username: string; role: string }>(): T | null {
   const raw = localStorage.getItem(USER_KEY)
   if (!raw) return null
   try {
-    return JSON.parse(raw)
+    return JSON.parse(raw) as T
   } catch {
     return null
   }
@@ -45,11 +55,12 @@ http.interceptors.response.use(
     const status = error.response?.status
     const detail = error.response?.data?.message
     if (status === 401) {
+      // 会话失效：清 localStorage 并广播，AuthContext 负责同步状态与跳转登录页
       clearSession()
       message.error('登录已失效，请重新登录')
-      if (!location.hash.includes('#/login')) {
-        location.hash = '#/login'
-      }
+      emit(SESSION_EXPIRED_EVENT)
+    } else if (error.code === 'ECONNABORTED') {
+      message.error('请求超时，诊断耗时较长请稍后重试')
     } else {
       message.error(detail || error.message || '请求失败')
     }

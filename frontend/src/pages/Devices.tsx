@@ -1,55 +1,84 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useState } from 'react'
 import {
   Button,
   Card,
   Form,
   Input,
   Modal,
+  Popconfirm,
+  Space,
   Table,
+  Tag,
   Typography,
   message,
 } from 'antd'
-import { PlusOutlined, ReloadOutlined } from '@ant-design/icons'
+import { DeleteOutlined, EditOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons'
 import dayjs from 'dayjs'
 import { http, unwrap } from '@/api/client'
+import { usePagedList } from '@/api/usePagedList'
 import type { Device } from '@/api/types'
 
+interface DeviceFormValues {
+  model: string
+  serial_number?: string
+  subsystem?: string
+  location?: string
+}
+
 export default function Devices() {
-  const [items, setItems] = useState<Device[]>([])
-  const [loading, setLoading] = useState(false)
-  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [modalOpen, setModalOpen] = useState(false)
+  const [editing, setEditing] = useState<Device | null>(null)
   const [submitting, setSubmitting] = useState(false)
-  const [form] = Form.useForm()
+  const [form] = Form.useForm<DeviceFormValues>()
+  const { items, total, page, pageSize, loading, reload, onPageChange } =
+    usePagedList<Device>('/devices')
 
-  const load = useCallback(async () => {
-    setLoading(true)
-    try {
-      const data = await unwrap<{ items: Device[] }>(http.get('/devices'))
-      setItems(data.items ?? [])
-    } catch {
-      // 拦截器已提示
-    } finally {
-      setLoading(false)
-    }
-  }, [])
+  const openCreate = () => {
+    setEditing(null)
+    form.resetFields()
+    setModalOpen(true)
+  }
 
-  useEffect(() => {
-    void load()
-  }, [load])
+  const openEdit = (device: Device) => {
+    setEditing(device)
+    form.setFieldsValue({
+      model: device.model,
+      serial_number: device.serial_number,
+      subsystem: device.subsystem,
+      location: device.location,
+    })
+    setModalOpen(true)
+  }
 
   const submit = async () => {
     const values = await form.validateFields()
     setSubmitting(true)
     try {
-      await unwrap(http.post('/devices', values))
-      message.success('设备已登记')
-      setDrawerOpen(false)
+      if (editing) {
+        await unwrap(http.put(`/devices/${editing.id}`, values))
+        message.success('设备资料已更新')
+      } else {
+        await unwrap(http.post('/devices', values))
+        message.success('设备已登记')
+      }
+      setModalOpen(false)
+      setEditing(null)
       form.resetFields()
-      void load()
+      reload()
     } catch {
-      // 拦截器已提示
+      // 错误提示由 axios 拦截器统一处理
     } finally {
       setSubmitting(false)
+    }
+  }
+
+  const remove = async (device: Device) => {
+    try {
+      await unwrap(http.delete(`/devices/${device.id}`))
+      message.success('设备已删除（历史维修记录保留）')
+      reload()
+    } catch {
+      // 错误提示由 axios 拦截器统一处理
     }
   }
 
@@ -67,12 +96,12 @@ export default function Devices() {
             <Button
               type="primary"
               icon={<PlusOutlined />}
-              onClick={() => setDrawerOpen(true)}
+              onClick={openCreate}
               style={{ marginRight: 8 }}
             >
               登记设备
             </Button>
-            <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading}>
+            <Button icon={<ReloadOutlined />} onClick={reload} loading={loading}>
               刷新
             </Button>
           </>
@@ -83,11 +112,26 @@ export default function Devices() {
           size="small"
           loading={loading}
           dataSource={items}
-          pagination={{ pageSize: 10 }}
+          pagination={{
+            current: page,
+            pageSize,
+            total,
+            showSizeChanger: true,
+            showTotal: (t) => `共 ${t} 条`,
+            onChange: onPageChange,
+          }}
           columns={[
             { title: '型号', dataIndex: 'model' },
-            { title: '序列号', dataIndex: 'serial_number' },
-            { title: '子系统', dataIndex: 'subsystem' },
+            {
+              title: '序列号',
+              dataIndex: 'serial_number',
+              render: (v: string) => v || <Tag>未填写</Tag>,
+            },
+            {
+              title: '子系统',
+              dataIndex: 'subsystem',
+              render: (v: string) => v || <Tag>未填写</Tag>,
+            },
             { title: '位置', dataIndex: 'location' },
             {
               title: '登记时间',
@@ -95,14 +139,40 @@ export default function Devices() {
               width: 180,
               render: (v: string) => dayjs(v).format('YYYY-MM-DD HH:mm'),
             },
+            {
+              title: '操作',
+              width: 150,
+              render: (_, row) => (
+                <Space size="small">
+                  <Button type="link" size="small" icon={<EditOutlined />} onClick={() => openEdit(row)}>
+                    编辑
+                  </Button>
+                  <Popconfirm
+                    title="删除该设备？"
+                    description="历史维修记录会保留（设备关联置空），此操作不可撤销。"
+                    okText="删除"
+                    okButtonProps={{ danger: true }}
+                    cancelText="取消"
+                    onConfirm={() => remove(row)}
+                  >
+                    <Button type="link" size="small" danger icon={<DeleteOutlined />}>
+                      删除
+                    </Button>
+                  </Popconfirm>
+                </Space>
+              ),
+            },
           ]}
         />
       </Card>
 
       <Modal
-        title="登记设备"
-        open={drawerOpen}
-        onCancel={() => setDrawerOpen(false)}
+        title={editing ? '编辑设备' : '登记设备'}
+        open={modalOpen}
+        onCancel={() => {
+          setModalOpen(false)
+          setEditing(null)
+        }}
         onOk={submit}
         confirmLoading={submitting}
         okText="保存"

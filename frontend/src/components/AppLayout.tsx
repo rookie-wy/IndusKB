@@ -4,6 +4,7 @@ import {
   FileTextOutlined,
   DatabaseOutlined,
   DesktopOutlined,
+  ToolOutlined,
   SafetyCertificateOutlined,
   DashboardOutlined,
   LogoutOutlined,
@@ -19,6 +20,7 @@ const menuItems = [
   { key: '/documents', icon: <FileTextOutlined />, label: <Link to="/documents">知识文档</Link> },
   { key: '/cases', icon: <DatabaseOutlined />, label: <Link to="/cases">案例中心</Link> },
   { key: '/devices', icon: <DesktopOutlined />, label: <Link to="/devices">设备台账</Link> },
+  { key: '/fault-records', icon: <ToolOutlined />, label: <Link to="/fault-records">维修记录</Link> },
   { key: '/audit', icon: <SafetyCertificateOutlined />, label: <Link to="/audit">高风险审计</Link> },
 ]
 

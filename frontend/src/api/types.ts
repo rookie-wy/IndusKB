@@ -41,6 +41,14 @@ export interface DiagnoseResult {
   trace_id: string
 }
 
+/** 分页列表响应（Go 侧统一形状：items + limit + offset + total）。 */
+export interface PageResult<T> {
+  items: T[]
+  limit: number
+  offset: number
+  total: number
+}
+
 export interface DocumentItem {
   id: string
   title: string
@@ -49,6 +57,12 @@ export interface DocumentItem {
   chunks_count: number
   version: number
   created_at: string
+}
+
+/** 临时案例详情额外返回浏览计数与审核提示（A13：24h 内被查看 ≥5 次进入审核）。 */
+export interface CaseDetail extends DocumentItem {
+  views?: number
+  notify_review?: boolean
 }
 
 export interface Device {
@@ -67,7 +81,8 @@ export interface FaultRecord {
   symptoms: string
   diagnosis: string
   solution: string
-  parts_used: { raw?: string } | string
+  /** 后端还原为 JSON 数组（修复前为 {"raw": "<json>"} 包装）。 */
+  parts_used: Array<{ code?: string; name?: string }> | string
   engineer_id: string
   status: string
   is_quick_shared: boolean
