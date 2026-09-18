@@ -1,5 +1,9 @@
 # 任务计划：IndusKB 企业级重构（Go 后端 + TS 前端 + Python Agent）
 
+> **📦 归档文档（冻结，不再维护）**
+> 本文记录 v2.2 → v3.0 重构的阶段划分、关键决策（D1–D8）与分阶段交付记录。全部阶段已完成，实施结论见 [../PROGRESS.md](../PROGRESS.md)。
+> 同级归档：[findings.md](findings.md)（能力与缺陷清单）· [progress-log.md](progress-log.md)（会话流水）
+
 ## 目标
 将 `D:\PythonProject\PythonProject3` 下的 IndusKB v2.2（FastAPI 单体 + Streamlit 原型，双副本、内嵌 git、30+ 处 bug）
 重构为企业级 monorepo：**backend(Go) + frontend(React+TS) + agent(Python)**，核心能力 100% 保留，修复全部已知缺陷，

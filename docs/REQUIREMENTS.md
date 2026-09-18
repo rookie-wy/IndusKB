@@ -5,6 +5,9 @@
 **前身**：v2.2（FastAPI 单体 + Streamlit 原型，快照见 git 提交 `61438f5`）
 **本文档地位**：项目唯一需求基线。v2.2 文档中所有核心能力需求全部继承并保留；差异与增强见 §10。
 
+> **配套文档**：[README.md](../README.md) 快速上手 · [ARCHITECTURE.md](ARCHITECTURE.md) 架构设计 · [API.md](API.md) 接口契约 · [PROGRESS.md](PROGRESS.md) 实施进度 · [docs/README.md](README.md) 文档索引
+> **历史归档**：v2.2 能力与缺陷清单、重构阶段计划见 [archive/](archive/)
+
 ---
 
 ## 1. 项目概述
@@ -55,10 +58,10 @@
 | Agent 服务 | **Python 3.11 + FastAPI + LangGraph** | 实体提取、分类、RAG 全管线、结构化诊断、风险标记、向量化入库 |
 | LLM 网关 | LiteLLM（DeepSeek）+ 熔断/重试/多模型降级 | 统一模型接入 |
 | 向量库 | ChromaDB（cosine 空间） | knowledge_chunks |
-| 业务库 | MySQL 8 | 9 张业务表（迁移脚本管理） |
-| 缓存 | Redis 7 | 会话状态、风险暂存、案例浏览计数、分布式锁 |
+| 业务库 | MySQL 8 | 8 张业务表（迁移脚本管理，见 §4.4） |
+| 缓存 | Redis 7 | 会话状态（含诊断会话）、风险暂存、案例浏览计数、分布式锁 |
 | 可观测 | 结构化日志（trace_id 全链路）+ Prometheus 指标（Go）+ Langfuse（预留） | |
-| 部署 | Docker Compose（7 服务）+ Makefile + GitHub Actions CI | |
+| 部署 | Docker Compose（6 服务）+ Makefile + GitHub Actions CI | |
 
 ### 3.2 服务边界与调用关系
 ```
@@ -91,24 +94,28 @@
 **A11 高风险扫描**（继承）：词库 `短接/旁路/带电操作/拆卸安全装置/屏蔽报警`（可配置），命中标记返回，**暂存/审计/确认由网关执行**。
 **A12 文档入库管线**（继承+修复）：PDF（MinerU→pdfplumber→PaddleOCR 降级链）/图片 OCR/txt/md/**docx（新增）**/**xlsx 故障代码表（新增）**；内容哈希查重；512/64 字符分块；metadata：tenant_id/document_id/chunk_type/language/page_number。
 **A13 快速分享**（继承）：故障记录校验 → tmp_case 权重 0.5 入库 → 浏览计数（≥5 次/24h 通知审核）。
-**A14 内部接口**：`/internal/diagnose`（单次/agent 模式）、`/internal/diagnose/continue`、`/internal/documents/ingest`、`/internal/cases/quick-share`、`/internal/health`；全部要求 `X-Internal-Token`。
+**A14 内部接口**（均要求 `X-Internal-Token`，完整契约见 [API.md §内部接口](API.md)）：
+`POST /internal/diagnose`（单次/agent 模式；追问由 Go 侧合并 query 后再调用本接口，故无独立 continue 路由）、`POST /internal/documents/ingest`、`POST /internal/cases/quick-share`、`POST /internal/cases/view`、`GET|POST /internal/health`。
 
 ### 4.2 Go 后端（`backend/`）——业务与安全域
 **B1 认证与 RBAC**（**新增能力**）：`POST /api/v1/auth/login` 签发 HS256 JWT（user_id/tenant_id/role）；角色 admin/expert/engineer；启动时种子管理员；密码 bcrypt。
 **B2 诊断编排代理**（继承）：`POST /diagnose`（单次）、`POST /diagnose/agent`、`POST /diagnose/agent/continue`；会话状态存 Redis（TTL 24h，记录合并历史与轮次）；对 agent 结果做**网关级高风险强制扫描**，命中则暂存 `risk:pending:{tenant}:{session}`（TTL 600s）并返回 `need_risk_confirm`。
 **B3 高风险确认与审计**（继承+修复）：`POST /high-risk/confirm` 校验会话归属 → 写 `high_risk_audit`（含原始建议全文）→ 删暂存 → 返回完整诊断；`GET /high-risk/audit`（admin）分页查询。
-**B4 文档管理**（继承+修复）：`POST /documents/upload`（大小 ≤ MAX_UPLOAD_SIZE、扩展名白名单、SHA256 查重；文件落盘 `AGENT_UPLOAD_DIR`，台账入 MySQL，解析+向量化调 agent）；`GET /documents`、`GET /documents/{id}`（补齐读取闭环）。
-**B5 案例管理**（继承+补齐）：`POST /cases/quick-share`；`GET /cases` 列表。
-**B6 设备与维修记录**（**新增能力**）：devices CRUD、fault-records 创建/列表/详情。
-**B7 会话与统计**（**新增能力**）：`GET /sessions/{id}` 查询诊断会话；`GET /stats` 看板（文档/案例/会话/高风险计数）。
+**B4 文档管理**（继承+修复）：`POST /documents/upload`（大小 ≤ `MAX_UPLOAD_MB`、扩展名白名单 `ALLOWED_UPLOAD_EXTS`、SHA256 查重；文件落盘 `UPLOAD_DIR`（默认 `./data/uploads`），台账入 MySQL，解析+向量化调 agent）；`GET /documents`、`GET /documents/{id}`（补齐读取闭环）。
+**B5 案例管理**（继承+补齐）：`POST /cases/quick-share`；`GET /cases` 列表；`GET /cases/{id}` 详情——**访问临时案例时由网关调用 agent `/internal/cases/view` 累计浏览**，达到阈值（24h 内 5 次）返回 `notify_review=true`，前端提示进入审核流程（A13 的网关触发点）。
+**B6 设备与维修记录**（**新增能力**）：devices **完整 CRUD**（`POST`/`GET` 列表/`GET` 详情/`PUT` 更新/`DELETE` 删除；删除通过外键 `ON DELETE SET NULL` 保留历史维修记录）；fault-records 创建/列表/详情。
+**B7 会话与统计**（**新增能力**）：`GET /sessions/{id}` 查询诊断会话（前端用于刷新后恢复对话）；`GET /stats` 看板（文档/案例/设备/维修记录/已沉淀案例/高风险确认计数）。
 **B8 横切**：统一响应 `{code,message,data,trace_id}`；错误码表；按 IP 限流（可配置）；请求超时；panic recover；访问日志；优雅停机；健康检查 `/healthz`（含 MySQL/Redis/Agent 依赖探测）。
 **B9 多租户隔离**（修复）：JWT claims → context；**所有**业务 SQL 强制 `tenant_id` 条件并建索引；调 agent 时透传 tenant。
 
 ### 4.3 前端（`frontend/`，React+TS）
-**F1 登录页**；**F2 诊断工作台**（对话式，支持 need_clarification 追问流与 need_risk_confirm 强制确认弹窗：显示风险词/后果警告，要求工号+备注）；**F3 知识文档**（上传/列表/详情/状态）；**F4 案例中心**（快速分享表单+列表+待审核水印）；**F5 设备台账**；**F6 审计日志**（admin）；**F7 看板**；统一 axios 客户端（token 注入、401 跳登录、trace_id 透传、错误码提示）；中文界面。
+**F1 登录页**；**F2 诊断工作台**（对话式，支持 need_clarification 追问流与 need_risk_confirm 强制确认弹窗：显示风险词/后果警告，要求工号+备注；可**关联设备台账**作为诊断先验；对话与轮次持久化，刷新后经 `GET /sessions/{id}` 校验并恢复）；**F3 知识文档**（上传/列表/**详情抽屉**/状态）；**F4 案例中心**（快速分享表单+列表+待审核水印+**详情抽屉**，打开临时案例触发浏览计数并在达阈值时提示审核）；**F5 设备台账**（登记/**编辑**/**删除**）；**F6 审计日志**（admin）；**F7 看板**；统一 axios 客户端（token 注入、401 跳登录、trace_id 透传、错误码提示）；中文界面。
 
 ### 4.4 数据模型（`backend/migrations/0001_init.sql`，继承 v2.2 §5 全部表 + 修复）
-9 张表：users（新增 password_hash/role/status）、devices、fault_records、documents（content_hash 租户内唯一）、knowledge_triplets、high_risk_audit（只追加）、interaction_logs、cost_records、diagnostic_sessions（新增：会话状态持久化）。全部：CHAR(36) 主键、tenant_id VARCHAR(32) + 索引、created_at DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3)、utf8mb4。向量库 collection：`knowledge_chunks`（cosine）。
+**8 张表**：users（新增 password_hash/role/status）、devices、fault_records、documents（content_hash 租户内唯一）、knowledge_triplets、high_risk_audit（只追加）、interaction_logs、cost_records。
+全部：CHAR(36) 主键、tenant_id VARCHAR(32) + 索引、created_at DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3)、utf8mb4。
+
+> **设计说明**：诊断会话（`diagnostic_sessions`）**不建表**，由 Redis 承载（TTL 24h，记录合并历史与轮次），以保证 agent 无状态、可水平扩展。向量库 collection：`knowledge_chunks`（cosine）。
 
 ### 4.5 API 契约（继承 v2.2 §6 并扩展，完整定义见 `docs/API.md`）
 响应统一包裹 `{"code":200,"message":"success","data":{...},"trace_id":"..."}`。
@@ -123,39 +130,44 @@
 ### 4.6 非功能需求
 - **安全**：JWT 密钥强制环境注入（拒绝默认值上线）、bcrypt、内部 token 隔离 agent、CORS 白名单可配、上传类型/大小校验、审计表只追加。
 - **可靠性**：LLM 熔断（失败率阈值 + 半开）→ 备用模型 → 结构化兜底；agent 调用超时 + 重试 + 熔断（Go 侧）；全部下游错误显式映射错误码（禁止吞错返 200）。
-- **可观测**：trace_id 全链路；访问日志；Prometheus `/metrics`（Go）；Langfuse 预留。
+- **可观测**：trace_id 全链路；访问日志；Prometheus `/metrics`（Go，**独立 Registry**：http 请求计数/时延直方图（path 用路由模板避免标签基数膨胀）、agent 调用计数/耗时、熔断状态；另含 runtime/进程指标）；**LLM 用量记录**——agent 累计 token/费用并随响应返回，网关写入 `cost_records`（agent 不直连业务库）；Langfuse 预留。
 - **可测试**：agent 客户端全部经 `core/clients.py` 惰性单例（可 patch）；Go service 层接口化 mock；核心算法（RRF/风险扫描/self-rag 判定/分块/映射）单测覆盖。
-- **可部署**：`docker compose up` 一键 7 服务；健康检查；数据卷持久化；`.env.example` 全量模板。
+- **可部署**：`docker compose up` 一键 6 服务（mysql / redis / chroma / agent / backend / frontend）；健康检查；数据卷持久化；`.env.example` 全量模板。
 
 ---
 
-## 5. 验收标准（重构完成定义）— 已达成（2026-09-13）
-1. ✅ agent pytest 40/40 全绿；backend `go test ./...` 全绿；frontend `tsc --noEmit` + build 通过。
-2. ✅（部分待 LLM Key）本地真实全栈冒烟 12/12 通过（scripts/smoke_e2e.py）：登录→上传→向量化→检索→分享→计数→审计闭环；诊断 LLM happy-path 需配置 DeepSeek API Key 后验证（单测已覆盖）。
-3. ✅ v2.2 能力清单（findings.md §Legacy 核心能力 1–11）逐项可在新系统找到对应实现 —— 见 §6 追溯矩阵。
-4. ✅ v2.2 缺陷清单（findings.md 30 项）全部修复或有明确替代设计。
+## 5. 验收标准（重构完成定义）
+> 达成情况见 [PROGRESS.md §四](PROGRESS.md)；本节只定义"做到什么算完成"，不记录进度。
+
+1. agent pytest 40/40 全绿；backend `go test ./...` 全绿；frontend `tsc --noEmit` + build 通过。
+2. 本地真实全栈冒烟 12/12 通过（`scripts/smoke_e2e.py`）：登录→上传→向量化→检索→分享→计数→审计闭环；诊断 LLM happy-path 需配置 DeepSeek API Key 后验证（单测已覆盖）。
+3. v2.2 能力清单（[docs/archive/findings.md](archive/findings.md) §Legacy 核心能力 1–11）逐项可在新系统找到对应实现 —— 见 §6 追溯矩阵。
+4. v2.2 缺陷清单（同文档 30 项）全部修复或有明确替代设计。
 
 ## 6. 能力追溯矩阵（v2.2 → v3.0）
 | v2.2 能力 | v3.0 实现位置 |
 |-----------|---------------|
-| LangGraph 诊断状态机 | `agent/agent/graph.py`（节点/条件边同构 + synthesize 节点） |
+| LangGraph 诊断状态机 | `agent/agent/graph.py`（7 节点：entity_extraction / classify / generate_simple_answer / rag / clarification / risk_scan / finalize） |
 | 实体提取/翻译 | `agent/agent/nodes/entity_extraction.py` |
-| 自适应分类/直答 | `agent/agent/nodes/classify.py`、`simple_answer.py` |
+| 自适应分类/直答 | `agent/agent/nodes/classify.py`、`simple_answer.py`（节点名 `generate_simple_answer`，避免与 state 键同名） |
 | HyDE/双路召回/RRF/Rerank/Self-RAG/Context | `agent/agent/services/rag/*` |
-| 引导式诊断 | `agent/agent/nodes/ask_clarification.py` + Go 会话状态 |
-| 高风险扫描/确认/审计 | `agent/agent/services/safety` + `backend/internal/service/risk`（网关强制） |
+| 结构化诊断报告 | `agent/agent/services/diagnosis/synthesizer.py`（由 `rag` 节点调用，非独立图节点） |
+| 引导式诊断 | `agent/agent/nodes/ask_clarification.py`（节点名 `clarification`）+ Go 会话状态 |
+| 高风险扫描/确认/审计 | `agent/agent/services/safety/` + `backend/internal/service/diagnose_service.go`（网关强制） |
 | 文档解析/分块/向量化 | `agent/agent/services/ingestion/*` |
 | 快速分享/浏览计数 | `agent/agent/services/ingestion/quick_share.py` + `backend` |
-| JWT 鉴权 | `backend/internal/middleware/auth.go`（新增登录签发） |
+| JWT 鉴权 | `backend/internal/api/middleware/middleware.go`（新增登录签发） |
 | 统一响应/错误码/trace | Go `pkg/response`、`pkg/errs`、trace 中间件 |
 | Redis/Chroma/MySQL/LiteLLM 客户端 | agent `core/clients.py` + Go `internal/infra` |
 | Streamlit 前端 | `frontend/`（React+TS 重写并扩展） |
 
 ## 7. 配置项（摘要，全量见 `.env.example`）
-`MYSQL_DSN`、`REDIS_URL`、`JWT_SECRET`、`INTERNAL_TOKEN`、`AGENT_BASE_URL`、`RATE_LIMIT_RPS`、`UPLOAD_DIR`、`MAX_UPLOAD_MB`、`CHROMA_HOST/PORT`、`LLM_MODEL`、`LLM_BACKUP_MODELS`、`EMBEDDING_MODEL_PATH`、`HIGH_RISK_KEYWORDS`（逗号分隔可覆盖）、`CORS_ORIGINS`。
+`JWT_SECRET`、`INTERNAL_TOKEN`、`ADMIN_DEFAULT_PASSWORD`、`MYSQL_DSN`、`REDIS_URL`、`AGENT_BASE_URL`、`AGENT_TIMEOUT_SEC`、`RATE_LIMIT_RPS`、`UPLOAD_DIR`、`MAX_UPLOAD_MB`、`ALLOWED_UPLOAD_EXTS`、`CHROMA_HOST/PORT`、`LLM_MODEL`、`LLM_BACKUP_MODELS`、`OPENAI_API_KEY`/`DEEPSEEK_API_KEY`、`EMBEDDING_MODEL_PATH`、`HF_LOCAL_FILES_ONLY`、`HIGH_RISK_KEYWORDS`（逗号分隔可覆盖）、`CORS_ORIGINS`、agent 侧 `DATA_DIR`。
+
+> **命名约定**：backend（Go）读取 `UPLOAD_DIR`；agent（Python）读取 `DATA_DIR`，其上传目录为 `DATA_DIR/uploads`。两者必须指向同一共享卷（compose 中统一为 `/data/agent-data`），否则 agent 无法读取 Go 落盘的文件。
 
 ## 8. 里程碑与模块推进顺序
-M0 仓库治理 → M1 需求文档 → M2 Agent → M3 Go 后端 → M4 前端 → M5 部署工程化 → M6 端到端验证。每模块完成即 git commit 并更新本档与 `progress.md`。
+M0 仓库治理 → M1 需求文档 → M2 Agent → M3 Go 后端 → M4 前端 → M5 部署工程化 → M6 端到端验证。每模块完成即 git commit，并更新本档与 [PROGRESS.md](PROGRESS.md)。
 
 ## 9. 风险与限制
 - 本地 LLM/Embedding/Rerank 首次加载需下载模型（可 `HF_LOCAL_FILES_ONLY` 离线）；无 GPU 时 CPU 推理较慢。

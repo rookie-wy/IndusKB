@@ -1,5 +1,11 @@
 # 发现与素材（重构依据）
 
+> **📦 归档文档（冻结，不再维护）**
+> 本文是 v2.2 → v3.0 重构期间的勘察素材：legacy 能力清单、缺陷清单与当时的环境事实。
+> 重构已于 2026-09-13 收官，清单中的缺陷已全部修复或有替代设计，**环境事实（缺失依赖等）已过期**。
+> 现行基线：[../REQUIREMENTS.md](../REQUIREMENTS.md) · 进度：[../PROGRESS.md](../PROGRESS.md)
+> 同级归档：[task_plan.md](task_plan.md)（阶段计划与决策）· [progress-log.md](progress-log.md)（会话流水）
+
 ## Legacy 核心能力清单（必须 100% 保留）
 1. **LangGraph 诊断状态机**（agent/graph.py）：entity_extraction → classify →{simple_qa→simple_answer→risk_scan→finalize | rag→(clarify|risk_scan)→finalize}；引导触发 top_score<0.6 或 self_rag 不充分；最多 3 轮；clarify 后合并 query 重跑全流程
 2. **实体提取**：LLM JSON 输出 FaultEntity{device_model*, part_name?, fault_code?, symptoms[], normalized_text*}，非中文先翻译，重试 3 次
