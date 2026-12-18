@@ -5,7 +5,7 @@
 > 本仓库为 v3.0 企业级重构版：**Go 后端网关 + React/TS 前端 + Python Agent 服务** 的 monorepo。
 > v2.2（FastAPI 单体 + Streamlit 原型）完整保留在 git 历史（提交 `61438f5`），能力与缺陷对照见 [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md)。
 
-**📚 文档**：[docs/README.md](docs/README.md) 索引 · [需求基线](docs/REQUIREMENTS.md) · [架构设计](docs/ARCHITECTURE.md) · [API 契约](docs/API.md) · [实施进度](docs/PROGRESS.md) · [缺陷与优化清单](docs/OPTIMIZATION.md) · [归档](docs/archive/)
+**📚 文档**：[docs/README.md](docs/README.md) 索引 · [需求基线](docs/REQUIREMENTS.md) · [架构设计](docs/ARCHITECTURE.md) · [API 契约](docs/API.md) · [实施进度](docs/PROGRESS.md) · [缺陷与优化清单](docs/OPTIMIZATION.md) · [RAG 评测报告](docs/RAG_EVAL.md) · [归档](docs/archive/)
 
 ---
 
@@ -19,6 +19,22 @@
 - **高风险操作二次确认与审计**：Agent 标记 + 网关强制扫描双保险；确认需工号+备注，写入只追加审计表（admin 可查）。
 - **临时知识快速发布**：维修案例秒级入库（权重 0.5、待审核水印），查看详情即累计浏览，24h 内达 5 次自动提示进入审核流程。
 - **企业级工程**：JWT 登录 + RBAC 三角色、多租户三层强制隔离、统一错误码与 trace_id 全链路、限流/熔断/重试/优雅停机、Prometheus 业务指标 + 告警规则、健康检查、CI、一键部署。
+
+## 📊 评测与验证（2026-12-18 实测）
+
+固定小语料：16 段**人工编写**的虚构设备手册片段（注塑机/CNC/包装线/通用安全）+ 20 条问题（16 条可回答、4 条领域外），脚本 `scripts/eval_rag.py` 直接调用生产检索实现（仅把 Chroma 取数指向内存集合），完整方法/命令/负结果见 [docs/RAG_EVAL.md](docs/RAG_EVAL.md)，原始 JSON 见 [results/rag_eval.json](results/rag_eval.json)。
+
+| 检索阶段（Top-5） | Hit@1 | Hit@3 | MRR@5 | 平均延迟/查询 |
+|---|---:|---:|---:|---:|
+| 稀疏 BM25（jieba） | 1.000 | 1.000 | 1.000 | 98 ms |
+| 稠密 BGE-M3 | 1.000 | 1.000 | 1.000 | 456 ms |
+| 稠密 + HyDE 改写 | **0.938** | 0.938 | 0.938 | 1796 ms |
+| 稠密 + 稀疏 → RRF(k=60) | 1.000 | 1.000 | 1.000 | 554 ms |
+| RRF + Cross-Encoder 重排（阈值 0.4） | 1.000 | 1.000 | 1.000 | **10931 ms** |
+
+- **Self-RAG 闸门**：可回答判「充分」**16/16**；领域外判「不足」**4/4**（且重排阈值 0.4 已把这 4 条过滤为空，双闸门结论一致）。
+- **全链路诊断（真实 DeepSeek + 内存向量库）**：`run_diagnosis` 对「注塑机螺杆打滑，计量不稳导致产品缺料怎么办」输出 `status=completed`、`top_score=0.9981`、4 条可能原因 + 4 步排查 + 1 条出处引用，耗时 22.2s，高风险扫描无命中 —— 验证 LLM happy-path 可跑通。
+- **如实记录的负结果**：本语料主题区分度低、指标触顶，**不能**证明混合检索/重排更优；HyDE 反而 1/16 错检且每查询多 ~1.3s；Cross-Encoder 在 CPU 上 10.9s/查询、无可见收益（候选 8–13 个/查询）。结论与后续口径见 [docs/RAG_EVAL.md](docs/RAG_EVAL.md)。
 
 ## 🏗️ 架构
 
@@ -56,7 +72,8 @@ make up                     # 等价于 docker compose -f deploy/docker-compose.
 | 项 | 命令 | 当前状态 |
 |---|---|---|
 | Go 后端 | `make test-backend`（`go vet` + `gofmt` + `go test`） | **37/37 通过** |
-| Python Agent | `make test-agent`（pytest） | **77/77 通过** |
+| Python Agent | `make test-agent`（pytest） | **80/80 通过**（含 RAG 评测指标 3 项） |
+| RAG 评测 | `.venv311\Scripts\python scripts\eval_rag.py` | 见上节「评测与验证」，结果写入 `results/rag_eval.json` |
 | 前端 | `make test-frontend`（`tsc --noEmit`） | 类型检查干净，构建通过 |
 | 告警规则 | `make check-alerts` | 9 条规则引用的指标均已注册 |
 | 端到端冒烟 | `python scripts/smoke_e2e.py` | 12/12 通过（需依赖服务就绪） |
@@ -118,6 +135,7 @@ Docker Compose 部署时，服务间地址由 compose 自动注入（服务名�
 | `DEEPSEEK_API_KEY` / `OPENAI_API_KEY` | LLM 凭据，缺失时诊断链路显式报错（不静默降级） | 空 |
 | `LLM_MODEL` / `LLM_BACKUP_MODELS` | 主/备模型（LiteLLM 格式），逗号分隔按序降级 | deepseek/deepseek-chat |
 | `EMBEDDING_MODEL_PATH` | BGE-M3 路径（约 2.3GB，首次启动下载） | BAAI/bge-m3 |
+| `RERANKER_MODEL_PATH` | bge-reranker-v2-m3 路径（重排，未配置/加载失败时降级为保留融合顺序） | BAAI/bge-reranker-v2-m3 |
 | `HF_LOCAL_FILES_ONLY` | 离线模式（模型已预置时设 true） | false |
 | `HIGH_RISK_KEYWORDS` | 高风险词库（逗号分隔，网关与 agent 同源） | 短接,旁路,带电操作,拆卸安全装置,屏蔽报警 |
 | `MAX_UPLOAD_MB` / `ALLOWED_UPLOAD_EXTS` | 上传大小上限 / 扩展名白名单（默认不含 `.doc`） | 50 / pdf,png,jpg,jpeg,docx,xlsx,txt,md |
@@ -142,16 +160,18 @@ induskb/
 ├── frontend/         # React+TS（src/{pages,components,api,auth}）
 ├── deploy/           # docker-compose.yml（6 服务）
 │   └── prometheus/   # 抓取配置 + 告警规则（monitoring profile）
-├── docs/             # README(索引) / REQUIREMENTS / ARCHITECTURE / API / PROGRESS / OPTIMIZATION
+├── docs/             # README(索引) / REQUIREMENTS / ARCHITECTURE / API / PROGRESS / OPTIMIZATION / RAG_EVAL
 │   └── archive/      # 重构过程归档（findings / task_plan / progress-log，冻结）
-├── scripts/          # smoke_e2e.py 端到端冒烟 · check_alerts.py 告警规则校验
+├── scripts/          # smoke_e2e.py 端到端冒烟 · check_alerts.py 告警规则校验 · eval_rag.py RAG 评测
+│   └── eval_data/    # 虚构评测语料（16 段手册片段）+ 20 条标注问题
+├── results/          # 评测产物（含 rag_eval.json）
 ├── Makefile          # make test / check-alerts / up / monitoring / down / build
 └── .github/workflows # CI（agent + backend + frontend + ops）
 ```
 
 ## 📌 已知限制与路线图（v3.x → v4.0）
 
-- **LLM happy-path 待验证**：诊断全链路（实体提取→检索→结构化报告）需配置 DeepSeek API Key 后真实验证；单测已覆盖，冒烟已验证无 Key 时优雅报错（50003）。
+- **LLM happy-path 已在评测语料上跑通，真实业务语料仍待验证**：`scripts/eval_rag.py` 在 16 段虚构手册 / 20 条问题上用真实 DeepSeek 跑通「实体提取→分类→HyDE→混合检索→重排→Self-RAG→结构化报告→风险扫描」全链路（1 条查询，22.2s）；更大规模真实手册上的稳定性和指标（含 MinerU 路径）仍需继续验证。
 - **MinerU 真机推理未跑通**：调用序列与降级路径已由 `agent/tests/test_doc_parsing.py`（真实 PDF + 真实 magic_pdf 类）钉住，但 `doc_analyze` 需 `ultralytics` + 模型权重，需在部署环境安装。当前缺依赖时由 pdfplumber 接管并在日志中如实上报原因。
 - **token 存于 localStorage**：XSS 可读取，视安全要求可改 HttpOnly Cookie（需后端配合）。
 - `knowledge_triplets` 表未写入（异步三元组抽取属 §11 规划项）；告警规则已就绪但未接 Alertmanager 接收渠道。
