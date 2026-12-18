@@ -95,7 +95,9 @@ def mineru_stub(monkeypatch):
     """注入可用的 doc_analyze（真实实现需 ultralytics + 权重，当前环境不可用）。
 
     返回 (recorder, set_markdown)，recorder 记录真实调用顺序。
+    magic-pdf 属 pyproject [ocr] 可选重型依赖，未安装时跳过依赖真实 PymuDocDataset 的用例。
     """
+    pytest.importorskip("magic_pdf", reason="可选重型依赖 magic-pdf 未安装（pip install -e agent[ocr]）")
     recorder: list = []
     state = {"markdown": "# MinerU markdown\n\nrelief valve 140-160 bar"}
 
@@ -128,6 +130,7 @@ def test_pymudocdataset_has_no_analyze_method():
     这是 MinerU 分支长期静默失败的直接原因；若未来 magic_pdf 真的添加了该方法，
     此断言会失败并提醒重新评估调用序列。
     """
+    pytest.importorskip("magic_pdf", reason="可选重型依赖 magic-pdf 未安装（pip install -e agent[ocr]）")
     from magic_pdf.data.dataset import PymuDocDataset
 
     assert not hasattr(PymuDocDataset, "analyze"), (
@@ -137,6 +140,7 @@ def test_pymudocdataset_has_no_analyze_method():
 
 def test_real_magic_pdf_exposes_expected_api():
     """确保我们依赖的 magic_pdf 接口仍然存在（版本漂移告警）。"""
+    pytest.importorskip("magic_pdf", reason="可选重型依赖 magic-pdf 未安装（pip install -e agent[ocr]）")
     from magic_pdf.config.enums import SupportedPdfParseMethod
     from magic_pdf.data.data_reader_writer import FileBasedDataWriter
     from magic_pdf.data.dataset import PymuDocDataset

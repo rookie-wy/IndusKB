@@ -9,6 +9,8 @@ pydantic-settings>=2.4
 
 # --- Agent 编排 ---
 langgraph>=0.2.0
+# 分块用 RecursiveCharacterTextSplitter（agent/services/ingestion/chunking.py 顶层导入，必须显式声明）
+langchain-text-splitters>=0.2.4
 
 # --- LLM 网关与弹性 ---
 litellm>=1.44
