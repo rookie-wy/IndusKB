@@ -7,12 +7,15 @@ from pathlib import Path
 
 import pytest
 
-# 在导入 agent 之前固定测试环境
+# 在导入 agent 之前固定测试环境（先确保 agent 包可导入）。
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-os.environ.setdefault("INTERNAL_TOKEN", "test-internal-token")
-os.environ.setdefault("APP_ENV", "test")
-os.environ.setdefault("DATA_DIR", "./.tmp-agent-data")
-os.environ.setdefault("OPENAI_API_KEY", "test-key")
+# 必须强制覆盖（不能 setdefault）：CI/本机若已注入 INTERNAL_TOKEN（如 ci-token），
+# setdefault 会保留外部值，而 test_api_internal 发送的是固定 "test-internal-token"，
+# 导致所有带鉴权的内部接口用例 401（CI 上 9 项失败的历史原因）。
+os.environ["INTERNAL_TOKEN"] = "test-internal-token"
+os.environ["APP_ENV"] = "test"
+os.environ["DATA_DIR"] = "./.tmp-agent-data"
+os.environ["OPENAI_API_KEY"] = "test-key"
 
 
 class FakeLLM:
